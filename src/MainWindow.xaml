@@ -198,6 +198,7 @@
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="40"/><ColumnDefinition Width="370"/></Grid.ColumnDefinitions>
       <StackPanel>
         <CheckBox x:Name="Auto" Style="{StaticResource Switch}">Запускать вместе с Windows</CheckBox>
+        <CheckBox x:Name="DiscordOn" Style="{StaticResource Switch}">Показывать мут Discord в углу экрана</CheckBox>
         <CheckBox x:Name="WinLock" Style="{StaticResource Switch}">Отключить клавишу Win (для игр)</CheckBox>
         <TextBlock Style="{StaticResource Note}" Margin="0,8,30,0">Подсветка хранится в памяти клавиатуры и остаётся после выключения компьютера. Менять её можно только по кабелю.</TextBlock>
       </StackPanel>

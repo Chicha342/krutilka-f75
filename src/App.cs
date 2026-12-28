@@ -49,6 +49,8 @@ namespace Krutilka
         readonly SpotifyService spotify = new SpotifyService();
         KnobHook hook;
         Overlay overlay;
+        DiscordService discord;
+        MuteBadge badge;
         Forms.NotifyIcon tray;
         Window win;
         KeyboardView board;
@@ -77,6 +79,8 @@ namespace Krutilka
             using (var s = Resource("MainWindow.xaml")) win = (Window)XamlReader.Load(s);
             board = F<KeyboardView>("Board");
             overlay = new Overlay(spotify);
+            discord = new DiscordService(settings);
+            badge = new MuteBadge();
             WireWindow();
             WireLight();
             WireKnob();
@@ -95,7 +99,9 @@ namespace Krutilka
             SetStatus("Ищу клавиатуру…");
             keyboard.Start();
             spotify.Start();
-            hook = new KnobHook(settings, spotify);
+            discord.Changed += s => OnUi(delegate { badge.Update(s); });
+            discord.Start();
+            hook = new KnobHook(settings, spotify) { DiscordKey = discord.KeyPressed };
             hook.Start();
             if (visible) ShowWindow();
         }
@@ -509,6 +515,7 @@ namespace Krutilka
                 try { settings.SyncAutostart(); }
                 catch (UnauthorizedAccessException) { SetStatus("Windows не разрешила изменить автозапуск"); }
             });
+            Switch("DiscordOn", settings.ShowDiscord, v => { settings.ShowDiscord = v; discord.Recheck(); });
             var lockBox = F<CheckBox>("WinLock");
             RoutedEventHandler h = delegate { if (!filling && state != null) SetLed(F75.OffWinLock, (byte)(lockBox.IsChecked == true ? 1 : 0)); };
             lockBox.Checked += h; lockBox.Unchecked += h;

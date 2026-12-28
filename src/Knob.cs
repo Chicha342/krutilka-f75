@@ -20,6 +20,7 @@ namespace Krutilka
         public volatile bool FallbackToSystem = false;
         public volatile bool ShowOverlay = true;
         public volatile bool Autostart = true;
+        public volatile bool ShowDiscord = true;
         public volatile int Step = 2;
         public volatile PressAction Press = PressAction.Player;
 
@@ -40,6 +41,7 @@ namespace Krutilka
                 if (d.TryGetValue("fallback", out v)) s.FallbackToSystem = v == "1";
                 if (d.TryGetValue("overlay", out v)) s.ShowOverlay = v == "1";
                 if (d.TryGetValue("autostart", out v)) s.Autostart = v == "1";
+                if (d.TryGetValue("discord", out v)) s.ShowDiscord = v == "1";
                 if (d.TryGetValue("step", out v) && int.TryParse(v, out n)) s.Step = Math.Max(1, Math.Min(20, n));
                 if (d.TryGetValue("onpress", out v) && Enum.TryParse(v, out p)) s.Press = p;
             }
@@ -54,6 +56,7 @@ namespace Krutilka
             File.WriteAllLines(FilePath, new[] {
                 "knob=" + (KnobEnabled ? 1 : 0), "fallback=" + (FallbackToSystem ? 1 : 0),
                 "overlay=" + (ShowOverlay ? 1 : 0), "autostart=" + (Autostart ? 1 : 0),
+                "discord=" + (ShowDiscord ? 1 : 0),
                 "step=" + Step, "onpress=" + Press });
         }
 
@@ -92,6 +95,10 @@ namespace Krutilka
         readonly HookProc proc;
         readonly bool[] swallowed = new bool[3];
         IntPtr hook;
+        bool deafenDown, muteDown;
+
+        /// <summary>Нажаты клавиши мута Discord. Сами клавиши проходят дальше как обычно.</summary>
+        public Action<int> DiscordKey;
 
         public KnobHook(Settings s, SpotifyService sp)
         {
@@ -130,9 +137,18 @@ namespace Krutilka
             if (code >= 0)
             {
                 int vk = Marshal.ReadInt32(l);
-                if (vk >= Mute && vk <= Up && Handle(vk, ((int)w & 1) == 0)) return (IntPtr)1;
+                bool down = ((int)w & 1) == 0;
+                if (vk >= Mute && vk <= Up && Handle(vk, down)) return (IntPtr)1;
+                if (vk == DiscordService.KeyDeafen) Notify(vk, down, ref deafenDown);
+                else if (vk == DiscordService.KeyMute) Notify(vk, down, ref muteDown);
             }
             return CallNextHookEx(hook, code, w, l);
+        }
+
+        void Notify(int vk, bool down, ref bool held)
+        {
+            if (down && !held && DiscordKey != null) DiscordKey(vk);
+            held = down;
         }
 
         bool Handle(int vk, bool down)
