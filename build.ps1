@@ -37,7 +37,7 @@ foreach ($p in $pngs) {
 foreach ($p in $pngs) { $w.Write([byte[]]$p.Data) }
 [IO.File]::WriteAllBytes($ico, $out.ToArray())
 
-$refs = 'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Xaml.dll',
+$refs = 'System.dll', 'System.Core.dll', 'System.Security.dll', 'System.Web.Extensions.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Xaml.dll',
     'System.Runtime.dll', 'System.Runtime.InteropServices.WindowsRuntime.dll', 'System.Threading.Tasks.dll', 'System.Runtime.WindowsRuntime.dll',
     'WPF\PresentationFramework.dll', 'WPF\PresentationCore.dll', 'WPF\WindowsBase.dll', 'WPF\UIAutomationClient.dll', 'WPF\UIAutomationTypes.dll' | ForEach-Object { "/r:$fw\$_" }
 $refs += 'Windows.Foundation.winmd', 'Windows.Media.winmd', 'Windows.Storage.winmd' | ForEach-Object { "/r:$wm\$_" }
@@ -45,6 +45,6 @@ $refs += 'Windows.Foundation.winmd', 'Windows.Media.winmd', 'Windows.Storage.win
 & "$fw\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /warn:4 `
     "/out:$root\Krutilka.exe" "/win32icon:$ico" "/win32manifest:$src\app.manifest" `
     "/res:$src\MainWindow.xaml,MainWindow.xaml" "/res:$ico,app.ico" $refs `
-    "$src\App.cs" "$src\Keyboard.cs" "$src\KeyboardView.cs" "$src\Discord.cs" "$src\Knob.cs" "$src\Overlay.cs" "$src\Spotify.cs"
+    "$src\App.cs" "$src\Keyboard.cs" "$src\KeyboardView.cs" "$src\Badge.cs" "$src\Discord.cs" "$src\DiscordRpc.cs" "$src\Knob.cs" "$src\Overlay.cs" "$src\Spotify.cs"
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 Get-Item "$root\Krutilka.exe" | Select-Object Name, Length

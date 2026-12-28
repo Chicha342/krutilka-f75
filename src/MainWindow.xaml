@@ -135,6 +135,7 @@
     <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,20,0,18">
       <RadioButton x:Name="TabLight" GroupName="tabs" Style="{StaticResource Tab}" IsChecked="True">Подсветка</RadioButton>
       <RadioButton x:Name="TabKnob" GroupName="tabs" Style="{StaticResource Tab}">Крутилка и Spotify</RadioButton>
+      <RadioButton x:Name="TabDiscord" GroupName="tabs" Style="{StaticResource Tab}">Discord</RadioButton>
       <RadioButton x:Name="TabMore" GroupName="tabs" Style="{StaticResource Tab}">Настройки</RadioButton>
     </StackPanel>
 
@@ -194,11 +195,55 @@
       </StackPanel>
     </Grid>
 
+    <Grid x:Name="PageDiscord" Grid.Row="3" Visibility="Collapsed">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="40"/><ColumnDefinition Width="370"/></Grid.ColumnDefinitions>
+      <StackPanel>
+        <TextBlock Style="{StaticResource Head}" Margin="0,0,0,14">Показывать в углу экрана</TextBlock>
+        <CheckBox x:Name="DiscordOn" Style="{StaticResource Switch}">Выключенный микрофон и наушники</CheckBox>
+        <CheckBox x:Name="PingOn" Style="{StaticResource Switch}">Высокий пинг</CheckBox>
+        <CheckBox x:Name="JoinsOn" Style="{StaticResource Switch}">Кто зашёл в мой голосовой канал и вышел</CheckBox>
+      </StackPanel>
+      <StackPanel Grid.Column="2">
+        <TextBlock Style="{StaticResource Head}">Высоким считать пинг от</TextBlock>
+        <WrapPanel x:Name="Pings"/>
+        <TextBlock Style="{StaticResource Head}" Margin="0,14,0,6">Точные данные от Discord</TextBlock>
+        <TextBlock x:Name="RpcStatus" Style="{StaticResource Note}"/>
+        <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+          <Button x:Name="RpcOpen" Style="{StaticResource Btn}">Настроить подключение</Button>
+          <Button x:Name="RpcOff" Style="{StaticResource Btn}">Отключить</Button>
+        </StackPanel>
+      </StackPanel>
+    </Grid>
+
+    <Grid x:Name="PageSetup" Grid.Row="3" Visibility="Collapsed">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="40"/><ColumnDefinition Width="370"/></Grid.ColumnDefinitions>
+      <StackPanel>
+        <TextBlock Style="{StaticResource Head}">Как получить Application ID</TextBlock>
+        <TextBlock Style="{StaticResource Note}" Foreground="{StaticResource Ink}" Margin="0,0,0,8">1. Откройте сайт Discord для разработчиков, нажмите New Application и дайте любое имя.</TextBlock>
+        <TextBlock Style="{StaticResource Note}" Foreground="{StaticResource Ink}" Margin="0,0,0,8">2. Слева откройте OAuth2. В Redirects добавьте http://localhost, включите Public Client и сохраните.</TextBlock>
+        <TextBlock Style="{StaticResource Note}" Foreground="{StaticResource Ink}" Margin="0,0,0,14">3. На странице General Information скопируйте Application ID. Секретный ключ не нужен.</TextBlock>
+        <StackPanel Orientation="Horizontal">
+          <Button x:Name="OpenPortal" Style="{StaticResource Btn}">Открыть сайт Discord</Button>
+          <Button x:Name="CopyRedirect" Style="{StaticResource Btn}">Скопировать адрес</Button>
+        </StackPanel>
+      </StackPanel>
+      <StackPanel Grid.Column="2">
+        <TextBlock Style="{StaticResource Head}">Application ID</TextBlock>
+        <Border Background="White" CornerRadius="7" BorderBrush="{StaticResource Ink}" BorderThickness="1.5" Margin="0,0,0,12">
+          <TextBox x:Name="AppId" MaxLength="24" BorderThickness="0" Background="Transparent" Padding="8,7,8,7" FontSize="16" AutomationProperties.Name="Application ID"/>
+        </Border>
+        <StackPanel Orientation="Horizontal">
+          <Button x:Name="RpcConnect" Style="{StaticResource Btn}">Подключить</Button>
+          <Button x:Name="SetupBack" Style="{StaticResource Btn}">Назад</Button>
+        </StackPanel>
+        <TextBlock x:Name="SetupStatus" Style="{StaticResource Note}" Margin="0,14,0,0"/>
+      </StackPanel>
+    </Grid>
+
     <Grid x:Name="PageMore" Grid.Row="3" Visibility="Collapsed">
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="40"/><ColumnDefinition Width="370"/></Grid.ColumnDefinitions>
       <StackPanel>
         <CheckBox x:Name="Auto" Style="{StaticResource Switch}">Запускать вместе с Windows</CheckBox>
-        <CheckBox x:Name="DiscordOn" Style="{StaticResource Switch}">Показывать мут Discord в углу экрана</CheckBox>
         <CheckBox x:Name="WinLock" Style="{StaticResource Switch}">Отключить клавишу Win (для игр)</CheckBox>
         <TextBlock Style="{StaticResource Note}" Margin="0,8,30,0">Подсветка хранится в памяти клавиатуры и остаётся после выключения компьютера. Менять её можно только по кабелю.</TextBlock>
       </StackPanel>

@@ -50,7 +50,9 @@ namespace Krutilka
         KnobHook hook;
         Overlay overlay;
         DiscordService discord;
-        MuteBadge badge;
+        DiscordRpc rpc;
+        bool rpcLive;
+        DiscordBadge badge;
         Forms.NotifyIcon tray;
         Window win;
         KeyboardView board;
@@ -80,11 +82,13 @@ namespace Krutilka
             board = F<KeyboardView>("Board");
             overlay = new Overlay(spotify);
             discord = new DiscordService(settings);
-            badge = new MuteBadge();
+            rpc = new DiscordRpc(settings);
+            badge = new DiscordBadge();
             WireWindow();
             WireLight();
             WireKnob();
             WireMore();
+            WireSetup();
             WireTray();
 
             try { settings.SyncAutostart(); }
@@ -99,8 +103,16 @@ namespace Krutilka
             SetStatus("Ищу клавиатуру…");
             keyboard.Start();
             spotify.Start();
-            discord.Changed += s => OnUi(delegate { badge.Update(s); });
+            // Пока официального подключения нет, то же самое читаем из окна Discord.
+            discord.MuteChanged += s => OnUi(delegate { if (!rpcLive) badge.SetMute(s); });
+            discord.PingChanged += (ms, about) => OnUi(delegate { if (!rpcLive) badge.SetPing(ms, about); });
+            discord.PersonMoved += (name, joined) => OnUi(delegate { if (!rpcLive) badge.ShowPerson(name, joined); });
+            rpc.StatusChanged += (s, text) => OnUi(delegate { OnRpc(s, text); });
+            rpc.MuteChanged += s => OnUi(delegate { badge.SetMute(s); });
+            rpc.PingChanged += ms => OnUi(delegate { badge.SetPing(ms, false); });
+            rpc.PersonMoved += (name, joined) => OnUi(delegate { badge.ShowPerson(name, joined); });
             discord.Start();
+            rpc.Start();
             hook = new KnobHook(settings, spotify) { DiscordKey = discord.KeyPressed };
             hook.Start();
             if (visible) ShowWindow();
@@ -133,9 +145,11 @@ namespace Krutilka
             {
                 F<Grid>("PageLight").Visibility = Vis(F<RadioButton>("TabLight").IsChecked == true);
                 F<Grid>("PageKnob").Visibility = Vis(F<RadioButton>("TabKnob").IsChecked == true);
+                F<Grid>("PageDiscord").Visibility = Vis(F<RadioButton>("TabDiscord").IsChecked == true);
+                F<Grid>("PageSetup").Visibility = Visibility.Collapsed;
                 F<Grid>("PageMore").Visibility = Vis(F<RadioButton>("TabMore").IsChecked == true);
             };
-            foreach (var n in new[] { "TabLight", "TabKnob", "TabMore" }) F<RadioButton>(n).Checked += tab;
+            foreach (var n in new[] { "TabLight", "TabKnob", "TabDiscord", "TabMore" }) F<RadioButton>(n).Checked += tab;
 
             frame.Tick += delegate
             {
@@ -515,7 +529,14 @@ namespace Krutilka
                 try { settings.SyncAutostart(); }
                 catch (UnauthorizedAccessException) { SetStatus("Windows не разрешила изменить автозапуск"); }
             });
-            Switch("DiscordOn", settings.ShowDiscord, v => { settings.ShowDiscord = v; discord.Recheck(); });
+            Switch("DiscordOn", settings.ShowDiscord, v => { settings.ShowDiscord = v; discord.Recheck(); rpc.Recheck(); });
+            Switch("PingOn", settings.ShowPing, v => { settings.ShowPing = v; discord.Recheck(); });
+            Switch("JoinsOn", settings.ShowJoins, v => { settings.ShowJoins = v; discord.Recheck(); });
+            foreach (int ms in new[] { 60, 80, 100, 150, 200 })
+                Option(F<Panel>("Pings"), "ping", ms + " мс", ms, v => { settings.PingLimit = (int)v; SaveSettings(); });
+            filling = true;
+            Select(F<Panel>("Pings"), settings.PingLimit);
+            filling = false;
             var lockBox = F<CheckBox>("WinLock");
             RoutedEventHandler h = delegate { if (!filling && state != null) SetLed(F75.OffWinLock, (byte)(lockBox.IsChecked == true ? 1 : 0)); };
             lockBox.Checked += h; lockBox.Unchecked += h;
@@ -526,6 +547,79 @@ namespace Krutilka
             // единица в прошивке = 30 секунд, 0 = не засыпать
             foreach (int min in new[] { 1, 3, 5, 10, 20, 0 })
                 Option(F<Panel>("Sleeps"), "sleep", min == 0 ? "Не засыпать" : min + " мин", min * 2, v => { if (state != null) SetLed(F75.OffSleep, (byte)(int)v); });
+        }
+
+        // ---------- подключение к Discord ----------
+
+        void ShowSetup(bool on)
+        {
+            F<Grid>("PageSetup").Visibility = Vis(on);
+            F<Grid>("PageDiscord").Visibility = Vis(!on);
+        }
+
+        void WireSetup()
+        {
+            var id = F<TextBox>("AppId");
+            id.Text = settings.DiscordAppId;
+            F<Button>("RpcOpen").Click += delegate { ShowSetup(true); };
+            F<Button>("SetupBack").Click += delegate { ShowSetup(false); };
+            F<Button>("OpenPortal").Click += delegate
+            {
+                try { Process.Start("https://discord.com/developers/applications"); }
+                catch (System.ComponentModel.Win32Exception) { F<TextBlock>("SetupStatus").Text = "Откройте в браузере discord.com/developers/applications"; }
+            };
+            F<Button>("CopyRedirect").Click += delegate
+            {
+                try { Clipboard.SetText(DiscordRpc.Redirect); F<TextBlock>("SetupStatus").Text = "Адрес скопирован"; }
+                catch (COMException) { F<TextBlock>("SetupStatus").Text = "Буфер обмена занят, попробуйте ещё раз"; }
+            };
+            F<Button>("RpcConnect").Click += delegate
+            {
+                var text = id.Text.Trim();
+                ulong number;
+                if (text.Length < 17 || text.Length > 20 || !ulong.TryParse(text, out number))
+                {
+                    F<TextBlock>("SetupStatus").Text = "Application ID состоит из 17–20 цифр. Скопируйте его на странице General Information";
+                    return;
+                }
+                settings.DiscordAppId = text;
+                SaveSettings();
+                F<TextBlock>("SetupStatus").Text = "Подключаюсь…";
+                rpc.Connect();
+            };
+            F<Button>("RpcOff").Click += delegate
+            {
+                settings.DiscordAppId = "";
+                SaveSettings();
+                id.Text = "";
+                rpc.Disconnect();
+            };
+            OnRpc(RpcStatus.Off, "");
+        }
+
+        void OnRpc(RpcStatus s, string text)
+        {
+            bool live = s == RpcStatus.Live;
+            if (live != rpcLive)
+            {
+                rpcLive = live;
+                discord.Suspended = live;
+                badge.SetMute(new MuteState());
+                badge.SetPing(0, false);
+                discord.Recheck();
+                if (live && F<Grid>("PageSetup").Visibility == Visibility.Visible) ShowSetup(false);
+            }
+            string line =
+                live ? "Подключено к Discord. Мут, пинг, входы и выходы видны и во время игры." :
+                s == RpcStatus.NoDiscord ? "Жду, когда запустится Discord." :
+                s == RpcStatus.NeedAuth ? "Нужно ещё раз разрешить доступ в Discord." :
+                s == RpcStatus.Authorizing ? "Разрешите доступ в окне Discord." :
+                s == RpcStatus.Failed ? text :
+                "Сейчас данные читаются из окна Discord. Пока оно закрыто игрой, входы и выходы не видны, а пинг примерный.";
+            F<TextBlock>("RpcStatus").Text = line;
+            F<TextBlock>("SetupStatus").Text = s == RpcStatus.Off ? "" : line;
+            F<Button>("RpcOpen").Visibility = Vis(!live);
+            F<Button>("RpcOff").Visibility = Vis(s != RpcStatus.Off);
         }
 
         [DllImport("dwmapi.dll")]

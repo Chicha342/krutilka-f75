@@ -21,6 +21,10 @@ namespace Krutilka
         public volatile bool ShowOverlay = true;
         public volatile bool Autostart = true;
         public volatile bool ShowDiscord = true;
+        public volatile bool ShowPing = true;
+        public volatile bool ShowJoins = true;
+        public volatile int PingLimit = 100;
+        public volatile string DiscordAppId = "";
         public volatile int Step = 2;
         public volatile PressAction Press = PressAction.Player;
 
@@ -42,6 +46,10 @@ namespace Krutilka
                 if (d.TryGetValue("overlay", out v)) s.ShowOverlay = v == "1";
                 if (d.TryGetValue("autostart", out v)) s.Autostart = v == "1";
                 if (d.TryGetValue("discord", out v)) s.ShowDiscord = v == "1";
+                if (d.TryGetValue("discordapp", out v)) s.DiscordAppId = v.Trim();
+                if (d.TryGetValue("ping", out v)) s.ShowPing = v == "1";
+                if (d.TryGetValue("joins", out v)) s.ShowJoins = v == "1";
+                if (d.TryGetValue("pinglimit", out v) && int.TryParse(v, out n)) s.PingLimit = Math.Max(30, Math.Min(1000, n));
                 if (d.TryGetValue("step", out v) && int.TryParse(v, out n)) s.Step = Math.Max(1, Math.Min(20, n));
                 if (d.TryGetValue("onpress", out v) && Enum.TryParse(v, out p)) s.Press = p;
             }
@@ -56,7 +64,7 @@ namespace Krutilka
             File.WriteAllLines(FilePath, new[] {
                 "knob=" + (KnobEnabled ? 1 : 0), "fallback=" + (FallbackToSystem ? 1 : 0),
                 "overlay=" + (ShowOverlay ? 1 : 0), "autostart=" + (Autostart ? 1 : 0),
-                "discord=" + (ShowDiscord ? 1 : 0),
+                "discord=" + (ShowDiscord ? 1 : 0), "ping=" + (ShowPing ? 1 : 0), "joins=" + (ShowJoins ? 1 : 0), "pinglimit=" + PingLimit, "discordapp=" + DiscordAppId,
                 "step=" + Step, "onpress=" + Press });
         }
 
