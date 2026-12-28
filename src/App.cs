@@ -1,0 +1,527 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Forms = System.Windows.Forms;
+
+[assembly: AssemblyTitle("Крутилка F75")]
+[assembly: AssemblyProduct("Крутилка F75")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+
+namespace Krutilka
+{
+    public static class Program
+    {
+        [STAThread]
+        public static void Main(string[] args)
+        {
+            bool first;
+            using (var mutex = new Mutex(true, "KrutilkaF75.Single", out first))
+            using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "KrutilkaF75.Show"))
+            {
+                if (!first) { show.Set(); return; }
+
+                var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                var ui = new Controller();
+                ThreadPool.RegisterWaitForSingleObject(show, delegate { app.Dispatcher.BeginInvoke(new Action(ui.ShowWindow)); }, null, -1, false);
+                ui.Start(Array.IndexOf(args, "--tray") < 0);
+                app.Run();
+                ui.Dispose();
+                GC.KeepAlive(mutex);
+            }
+        }
+    }
+
+    public class Controller : IDisposable
+    {
+        readonly Settings settings = Settings.Load();
+        readonly KeyboardService keyboard = new KeyboardService();
+        readonly SpotifyService spotify = new SpotifyService();
+        KnobHook hook;
+        Overlay overlay;
+        Forms.NotifyIcon tray;
+        Window win;
+        KeyboardView board;
+
+        KeyboardState state;                                        // null, пока клавиатура не прочитана
+        readonly Dictionary<int, byte> dirtyLed = new Dictionary<int, byte>();
+        readonly Dictionary<int, byte> dirtyPalette = new Dictionary<int, byte>();
+        bool dirtyKeys, filling, saving;
+        double brushHue; double brushSat = 1; bool brushOff;        // «кисть» для своих цветов
+        int brushSlot = -1;
+        readonly DispatcherTimer flush = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
+        readonly DispatcherTimer frame = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(33) };
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        double lastFrame;
+
+        static readonly Color[] Factory = {
+            Color.FromRgb(255,0,0), Color.FromRgb(0,255,0), Color.FromRgb(0,0,255), Color.FromRgb(255,255,0),
+            Color.FromRgb(255,0,255), Color.FromRgb(0,255,255), Color.FromRgb(255,255,255) };
+
+        T F<T>(string name) where T : class { return (T)win.FindName(name); }
+
+        static Stream Resource(string name) { return Assembly.GetExecutingAssembly().GetManifestResourceStream(name); }
+
+        public void Start(bool visible)
+        {
+            using (var s = Resource("MainWindow.xaml")) win = (Window)XamlReader.Load(s);
+            board = F<KeyboardView>("Board");
+            overlay = new Overlay(spotify);
+            WireWindow();
+            WireLight();
+            WireKnob();
+            WireMore();
+            WireTray();
+
+            try { settings.SyncAutostart(); }
+            catch (UnauthorizedAccessException) { }
+
+            keyboard.Loaded += s => OnUi(delegate { OnLoaded(s); });
+            keyboard.Disconnected += d => OnUi(delegate { OnDisconnected(d); });
+            keyboard.Failed += m => OnUi(delegate { saving = false; SetStatus(m); keyboardFailed = true; });
+            keyboard.Saved += () => OnUi(delegate { saving = false; if (dirtyLed.Count + dirtyPalette.Count == 0 && !dirtyKeys) SetStatus("Сохранено в клавиатуре"); });
+            spotify.Changed += (s, byKnob) => OnUi(delegate { OnSpotify(s, byKnob); });
+
+            SetStatus("Ищу клавиатуру…");
+            keyboard.Start();
+            spotify.Start();
+            hook = new KnobHook(settings, spotify);
+            hook.Start();
+            if (visible) ShowWindow();
+        }
+
+        bool keyboardFailed;
+
+        void OnUi(Action a) { win.Dispatcher.BeginInvoke(a); }
+        void SetStatus(string s) { F<TextBlock>("Status").Text = s; }
+
+        // ---------- окно и трей ----------
+
+        void WireWindow()
+        {
+            win.SourceInitialized += delegate
+            {
+                int round = 2;
+                DwmSetWindowAttribute(new WindowInteropHelper(win).Handle, 33, ref round, 4); // скруглённые углы Windows 11
+            };
+            using (var i = Resource("app.ico")) win.Icon = System.Windows.Media.Imaging.BitmapFrame.Create(i,
+                System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+            win.Closing += (s, e) => { if (!quitting) { e.Cancel = true; win.Hide(); } };
+            win.IsVisibleChanged += delegate { UpdateActivity(); };
+            win.StateChanged += delegate { UpdateActivity(); };
+            win.Activated += delegate { if (!HasPending && !saving && state != null || keyboardFailed) { keyboardFailed = false; keyboard.Reload(); } };
+            F<Button>("Minimize").Click += delegate { win.WindowState = WindowState.Minimized; };
+            F<Button>("CloseBtn").Click += delegate { win.Close(); };
+
+            RoutedEventHandler tab = delegate
+            {
+                F<Grid>("PageLight").Visibility = Vis(F<RadioButton>("TabLight").IsChecked == true);
+                F<Grid>("PageKnob").Visibility = Vis(F<RadioButton>("TabKnob").IsChecked == true);
+                F<Grid>("PageMore").Visibility = Vis(F<RadioButton>("TabMore").IsChecked == true);
+            };
+            foreach (var n in new[] { "TabLight", "TabKnob", "TabMore" }) F<RadioButton>(n).Checked += tab;
+
+            frame.Tick += delegate
+            {
+                double now = clock.Elapsed.TotalSeconds;
+                bool still = !SystemParameters.ClientAreaAnimation; // уважаем отключённые анимации Windows
+                board.Advance(still ? 0 : Math.Min(.1, now - lastFrame));
+                lastFrame = now;
+            };
+            flush.Tick += delegate { Flush(); };
+        }
+
+        static Visibility Vis(bool v) { return v ? Visibility.Visible : Visibility.Collapsed; }
+
+        void UpdateActivity()
+        {
+            bool on = win.IsVisible && win.WindowState != WindowState.Minimized;
+            frame.IsEnabled = on;
+            spotify.FastPolling = on;
+        }
+
+        public void ShowWindow()
+        {
+            win.Show();
+            if (win.WindowState == WindowState.Minimized) win.WindowState = WindowState.Normal;
+            win.Activate();
+        }
+
+        bool quitting;
+        void WireTray()
+        {
+            var menu = new Forms.ContextMenuStrip();
+            menu.Items.Add("Открыть", null, delegate { ShowWindow(); });
+            menu.Items.Add("Выйти", null, delegate
+            {
+                quitting = true;
+                tray.Visible = false;
+                Application.Current.Shutdown();
+            });
+            System.Drawing.Icon icon;
+            using (var i = Resource("app.ico")) icon = new System.Drawing.Icon(i, Forms.SystemInformation.SmallIconSize);
+            tray = new Forms.NotifyIcon { Icon = icon, Text = "Крутилка F75", ContextMenuStrip = menu, Visible = true };
+            tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) ShowWindow(); };
+        }
+
+        public void Dispose() { tray.Dispose(); }
+
+        // ---------- клавиатура ----------
+
+        bool HasPending { get { return dirtyLed.Count > 0 || dirtyPalette.Count > 0 || dirtyKeys; } }
+
+        void OnLoaded(KeyboardState s)
+        {
+            if (HasPending) return; // пользователь уже что-то меняет, не затираем
+            state = s;
+            board.Online = true;
+            SetStatus("Клавиатура подключена");
+            FixKnobMode();
+            Fill();
+        }
+
+        void OnDisconnected(bool dongle)
+        {
+            state = null;
+            dirtyLed.Clear(); dirtyPalette.Clear(); dirtyKeys = false;
+            board.Online = false;
+            F<Grid>("PageLight").IsEnabled = false;
+            F<Grid>("PageLight").Opacity = .45;
+            KeyboardOnly(false);
+            SetStatus(dongle ? "Крутилка работает. Для подсветки подключите кабель" : "Подключите клавиатуру кабелем, чтобы менять подсветку");
+        }
+
+        void KeyboardOnly(bool on)
+        {
+            foreach (var n in new[] { "WinLock", "Sides", "Sleeps" })
+            {
+                F<FrameworkElement>(n).IsEnabled = on;
+                F<FrameworkElement>(n).Opacity = on ? 1 : .45;
+            }
+        }
+
+        // В режиме «подсветка» крутилка не присылает громкость, поэтому возвращаем обычный режим.
+        void FixKnobMode()
+        {
+            if (state != null && settings.KnobEnabled && state.Led[F75.OffKnob] != 0) SetLed(F75.OffKnob, 0);
+        }
+
+        void SetLed(int offset, byte value)
+        {
+            if (state.Led[offset] == value) return;
+            state.Led[offset] = value;
+            dirtyLed[offset] = value;
+            Touch();
+        }
+
+        void Touch()
+        {
+            SetStatus("Сохраняю…");
+            flush.Stop(); flush.Start(); // пишем один раз, когда движение закончилось
+        }
+
+        void Flush()
+        {
+            if (saving) return;
+            flush.Stop();
+            if (!HasPending || state == null) return;
+            saving = true;
+            keyboard.Apply(new Dictionary<int, byte>(dirtyLed), new Dictionary<int, byte>(dirtyPalette),
+                dirtyKeys ? (byte[])state.Keys.Clone() : null);
+            dirtyLed.Clear(); dirtyPalette.Clear(); dirtyKeys = false;
+        }
+
+        // ---------- подсветка ----------
+
+        int Effect { get { return state.Led[F75.OffEffect]; } }
+        int Slot { get { return F75.SlotOffset(EffectDef.Get(Effect) != null ? Effect : 1); } }
+        int ColorSlot { get { return state.Led[Slot + 1] & 15; } }
+
+        Color PaletteColor(int effect, int i)
+        {
+            int o = effect * 21 + i * 3;
+            if (PaletteEmpty(effect)) return Factory[i];
+            return Color.FromRgb(state.Palette[o], state.Palette[o + 1], state.Palette[o + 2]);
+        }
+
+        // У части эффектов палитра в прошивке пустая (все цвета чёрные): показываем и записываем заводские.
+        bool PaletteEmpty(int effect)
+        {
+            for (int o = effect * 21; o < effect * 21 + 21; o++) if (state.Palette[o] != 0) return false;
+            return true;
+        }
+
+        void EnsurePalette(int effect)
+        {
+            if (!PaletteEmpty(effect)) return;
+            for (int i = 0; i < 7; i++) SetPalette(effect, i, Factory[i]);
+        }
+
+        RadioButton Option(Panel parent, string group, string text, object tag, Action<object> pick)
+        {
+            var r = new RadioButton { Content = text, GroupName = group, Tag = tag, Style = (Style)win.FindResource("Chip") };
+            r.Checked += delegate { if (!filling) pick(tag); };
+            parent.Children.Add(r);
+            return r;
+        }
+
+        static void Select(Panel p, object value)
+        {
+            foreach (RadioButton r in p.Children) r.IsChecked = r.Tag.Equals(value);
+        }
+
+        void WireLight()
+        {
+            foreach (var e in EffectDef.All)
+                Option(F<Panel>("Effects"), "effect", e.Name, e.Id, v => { SetLed(F75.OffEffect, (byte)(int)v); Fill(); });
+
+            string[] names = { "Цвет 1", "Цвет 2", "Цвет 3", "Цвет 4", "Цвет 5", "Цвет 6", "Цвет 7", "Радуга" };
+            for (int i = 0; i < 8; i++)
+            {
+                int n = i;
+                var r = new RadioButton { GroupName = "color", Tag = i, Style = (Style)win.FindResource("Swatch"), ToolTip = names[i] };
+                System.Windows.Automation.AutomationProperties.SetName(r, names[i]);
+                if (i == 7) r.Background = Gradient(6, 0, 1, 1, 1);
+                r.Checked += delegate { if (!filling) PickSwatch(n); };
+                F<Panel>("Swatches").Children.Add(r);
+            }
+            F<Slider>("Hue").Background = Gradient(12, 0, 1, 1, 1);
+
+            F<Slider>("Bright").ValueChanged += (s, e) =>
+            {
+                if (filling || state == null) return;
+                SetLed(Slot, (byte)e.NewValue); Fill();
+            };
+            F<Slider>("Speed").ValueChanged += (s, e) =>
+            {
+                if (filling || state == null) return;
+                SetLed(Slot + 1, (byte)((int)e.NewValue << 4 | ColorSlot)); Fill();
+            };
+            RoutedPropertyChangedEventHandler<double> mix = delegate { if (!filling && state != null) MixColor(); };
+            F<Slider>("Hue").ValueChanged += mix;
+            F<Slider>("Sat").ValueChanged += mix;
+
+            F<Button>("FactoryColors").Click += delegate
+            {
+                for (int i = 0; i < 7; i++) SetPalette(Effect, i, Factory[i]);
+                Fill();
+            };
+            F<Button>("FillAll").Click += delegate { PaintKeys(KeyboardView.Keys, BrushColor); };
+            F<Button>("ClearAll").Click += delegate { PaintKeys(KeyboardView.Keys, Colors.Black); };
+            board.KeyPainted += k => PaintKeys(new[] { k }, BrushColor);
+        }
+
+        Color BrushColor { get { return brushOff ? Colors.Black : KeyboardView.Hsv(brushHue, brushSat, 1); } }
+
+        void PaintKeys(IEnumerable<KeyDef> keys, Color c)
+        {
+            if (state == null) return;
+            bool changed = false;
+            foreach (var k in keys)
+            {
+                var a = state.Keys;
+                if (a[k.Index] == c.R && a[126 + k.Index] == c.G && a[252 + k.Index] == c.B) continue;
+                a[k.Index] = c.R; a[126 + k.Index] = c.G; a[252 + k.Index] = c.B;
+                changed = true;
+            }
+            if (!changed) return;
+            dirtyKeys = true;
+            Touch();
+        }
+
+        void SetPalette(int effect, int i, Color c)
+        {
+            int o = effect * 21 + i * 3;
+            byte[] rgb = { c.R, c.G, c.B };
+            bool changed = false;
+            for (int n = 0; n < 3; n++)
+            {
+                if (state.Palette[o + n] == rgb[n]) continue;
+                state.Palette[o + n] = rgb[n];
+                dirtyPalette[o + n] = rgb[n];
+                changed = true;
+            }
+            if (changed) Touch();
+        }
+
+        void PickSwatch(int i)
+        {
+            if (state == null) return;
+            if (Effect == EffectDef.PerKey)
+            {
+                brushSlot = i; brushOff = i == 7; // последний образец в этом режиме — «без света»
+                if (i < 7) ToHueSat(Factory[i], out brushHue, out brushSat);
+            }
+            else
+            {
+                if (i < 7) EnsurePalette(Effect);
+                SetLed(Slot + 1, (byte)(state.Led[Slot + 1] & 0xF0 | i));
+            }
+            Fill();
+        }
+
+        void MixColor()
+        {
+            double h = F<Slider>("Hue").Value, s = F<Slider>("Sat").Value;
+            if (Effect == EffectDef.PerKey) { brushHue = h; brushSat = s; brushOff = false; brushSlot = -1; }
+            else if (ColorSlot < 7) { EnsurePalette(Effect); SetPalette(Effect, ColorSlot, KeyboardView.Hsv(h, s, 1)); }
+            Fill(false);
+        }
+
+        static void ToHueSat(Color c, out double h, out double s)
+        {
+            double r = c.R, g = c.G, b = c.B, max = Math.Max(r, Math.Max(g, b)), min = Math.Min(r, Math.Min(g, b)), d = max - min;
+            s = max == 0 ? 0 : d / max;
+            if (d == 0) { h = 0; return; }
+            h = max == r ? (g - b) / d : max == g ? 2 + (b - r) / d : 4 + (r - g) / d;
+            h /= 6; if (h < 0) h += 1;
+        }
+
+        static Brush Gradient(int stops, double h0, double h1, double s0, double s1)
+        {
+            var g = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
+            for (int i = 0; i <= stops; i++)
+            {
+                double t = (double)i / stops;
+                g.GradientStops.Add(new GradientStop(KeyboardView.Hsv(Math.Min(.9999, h0 + (h1 - h0) * t), s0 + (s1 - s0) * t, 1), t));
+            }
+            return g;
+        }
+
+        /// <summary>Переносит состояние клавиатуры в элементы окна.</summary>
+        void Fill(bool moveMixer = true)
+        {
+            filling = true;
+            F<Grid>("PageLight").IsEnabled = true;
+            F<Grid>("PageLight").Opacity = 1;
+            KeyboardOnly(true);
+
+            var e = EffectDef.Get(Effect) ?? new EffectDef(Effect, "", false, false);
+            bool perKey = e.Id == EffectDef.PerKey;
+            int bright = state.Led[Slot], speed = state.Led[Slot + 1] >> 4, slot = Math.Min(7, ColorSlot);
+            Select(F<Panel>("Effects"), e.Id);
+            F<Slider>("Bright").Value = bright;
+            F<TextBlock>("BrightValue").Text = bright == 0 ? "выкл" : bright + " из 9";
+            F<Slider>("Speed").Value = speed;
+            F<TextBlock>("SpeedValue").Text = speed + 1 + " из 5";
+            F<FrameworkElement>("SpeedBox").Visibility = e.Speed ? Visibility.Visible : Visibility.Hidden;
+            F<FrameworkElement>("ColorBox").Visibility = Vis(e.Color || perKey);
+            F<FrameworkElement>("NoColor").Visibility = Vis(!e.Color && !perKey);
+            F<FrameworkElement>("PaintTools").Visibility = Vis(perKey);
+            F<FrameworkElement>("FactoryColors").Visibility = Vis(!perKey);
+            F<TextBlock>("ColorTitle").Text = perKey ? "Выберите цвет и проведите по клавишам" : "Цвет";
+
+            var sw = F<Panel>("Swatches").Children;
+            for (int i = 0; i < 7; i++)
+                ((RadioButton)sw[i]).Background = new SolidColorBrush(e.Color ? PaletteColor(e.Id, i) : Factory[i]);
+            var last = (RadioButton)sw[7];
+            last.Background = perKey ? Brushes.Black : Gradient(6, 0, 1, 1, 1);
+            last.ToolTip = perKey ? "Без света" : "Радуга";
+            int chosen = perKey ? brushSlot : slot;
+            for (int i = 0; i < 8; i++) ((RadioButton)sw[i]).IsChecked = i == chosen;
+
+            Color tint = e.Color && slot < 7 ? PaletteColor(e.Id, slot) : Colors.White;
+            double h = brushHue, s = brushSat;
+            if (!perKey) ToHueSat(tint, out h, out s);
+            if (moveMixer)
+            {
+                if (s > 0) F<Slider>("Hue").Value = h;
+                F<Slider>("Sat").Value = s;
+            }
+            double hue = F<Slider>("Hue").Value;
+            F<Slider>("Sat").Background = Gradient(1, hue, hue, 0, 1);
+            F<Slider>("Hue").IsEnabled = F<Slider>("Sat").IsEnabled = perKey || slot < 7;
+
+            board.EffectId = e.Id; board.Brightness = bright; board.Speed = speed;
+            board.Rainbow = !e.Color || slot == 7; board.Tint = tint; board.KeyColors = state.Keys;
+
+            F<CheckBox>("WinLock").IsChecked = state.Led[F75.OffWinLock] != 0;
+            Select(F<Panel>("Sides"), (int)state.Led[F75.OffSide]);
+            Select(F<Panel>("Sleeps"), (int)state.Led[F75.OffSleep]);
+            filling = false;
+        }
+
+        // ---------- крутилка и Spotify ----------
+
+        void Switch(string name, bool value, Action<bool> set)
+        {
+            var c = F<CheckBox>(name);
+            c.IsChecked = value;
+            RoutedEventHandler h = delegate { if (filling) return; set(c.IsChecked == true); SaveSettings(); };
+            c.Checked += h; c.Unchecked += h;
+        }
+
+        void SaveSettings()
+        {
+            try { settings.Save(); }
+            catch (IOException) { SetStatus("Не удалось сохранить настройки программы"); }
+            catch (UnauthorizedAccessException) { SetStatus("Не удалось сохранить настройки программы"); }
+        }
+
+        void WireKnob()
+        {
+            Switch("KnobOn", settings.KnobEnabled, v => { settings.KnobEnabled = v; FixKnobMode(); });
+            Switch("Fallback", settings.FallbackToSystem, v => settings.FallbackToSystem = v);
+            Switch("OverlayOn", settings.ShowOverlay, v => settings.ShowOverlay = v);
+            foreach (int n in new[] { 1, 2, 4, 5, 10 })
+                Option(F<Panel>("Steps"), "step", n + "%", n, v => { settings.Step = (int)v; SaveSettings(); });
+            Action<string, PressAction> press = (t, a) =>
+                Option(F<Panel>("Presses"), "press", t, a, v => { settings.Press = (PressAction)v; SaveSettings(); });
+            press("Пауза и треки", PressAction.Player);
+            press("Без звука", PressAction.Mute);
+            filling = true;
+            Select(F<Panel>("Steps"), settings.Step);
+            Select(F<Panel>("Presses"), settings.Press);
+            filling = false;
+
+            board.KnobTurned += d => spotify.Turn(d * settings.Step);
+            board.KnobPressed += delegate { hook.Press(); };
+        }
+
+        void OnSpotify(SpotifyState s, bool byKnob)
+        {
+            if (byKnob && s.HasSound && s.Volume != board.Volume) board.Spin(s.Volume > board.Volume ? 1 : -1);
+            board.HasSound = s.HasSound; board.Volume = s.Volume; board.Muted = s.Muted;
+            F<TextBlock>("BigVolume").Text = !s.HasSound ? "–" : s.Muted ? "Тихо" : s.Volume + "%";
+            F<TextBlock>("Track").Text = !s.Running ? "Spotify не запущен" : s.Track.Length > 0 ? s.Track : s.HasSound ? "Spotify" : "Включите трек в Spotify";
+            F<TextBlock>("Artist").Text = !s.Running ? "Откройте его, и крутилка подхватит громкость" : s.Artist;
+            if (byKnob && settings.ShowOverlay) overlay.Show(s);
+            else overlay.Refresh(s);
+        }
+
+        // ---------- настройки ----------
+
+        void WireMore()
+        {
+            Switch("Auto", settings.Autostart, v =>
+            {
+                settings.Autostart = v;
+                try { settings.SyncAutostart(); }
+                catch (UnauthorizedAccessException) { SetStatus("Windows не разрешила изменить автозапуск"); }
+            });
+            var lockBox = F<CheckBox>("WinLock");
+            RoutedEventHandler h = delegate { if (!filling && state != null) SetLed(F75.OffWinLock, (byte)(lockBox.IsChecked == true ? 1 : 0)); };
+            lockBox.Checked += h; lockBox.Unchecked += h;
+
+            string[] sides = { "Выключена", "Заливка", "Дыхание", "Постоянная" };
+            for (int i = 0; i < 4; i++)
+                Option(F<Panel>("Sides"), "side", sides[i], i, v => { if (state != null) SetLed(F75.OffSide, (byte)(int)v); });
+            // единица в прошивке = 30 секунд, 0 = не засыпать
+            foreach (int min in new[] { 1, 3, 5, 10, 20, 0 })
+                Option(F<Panel>("Sleeps"), "sleep", min == 0 ? "Не засыпать" : min + " мин", min * 2, v => { if (state != null) SetLed(F75.OffSleep, (byte)(int)v); });
+        }
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
+    }
+}
