@@ -79,18 +79,57 @@ namespace Krutilka
         [PreserveSig] int GetPeakValue(out float v);
     }
 
+    /// <summary>Чем управляет крутилка. Auto: тем, что сейчас играет.</summary>
+    public enum MusicSource { Auto, Spotify, SoundCloud }
+
     public class SpotifyState
     {
+        public MusicSource Source = MusicSource.Spotify; // Spotify или SoundCloud
+        public string SourceName { get { return Source == MusicSource.SoundCloud ? "SoundCloud" : "Spotify"; } }
+        public string OffTitle { get { return Source == MusicSource.SoundCloud ? "SoundCloud не играет" : "Spotify не запущен"; } }
         public bool Running;     // процесс запущен
         public bool HasSound;    // есть звуковая сессия, громкость можно менять
         public int Volume;       // 0..100
         public bool Muted;
+        public bool Linked;      // расширение Firefox на связи
         public string Track = "";
         public string Artist = "";
         public CoverArt Cover = CoverArt.Empty;
+        public bool Playing;
+        public TimeSpan Duration, Position;  // Position верна на момент Stamp
+        public DateTime Stamp;
+
+        /// <summary>Сколько трека уже прошло, 0..1.</summary>
+        public double Progress
+        {
+            get
+            {
+                if (Duration <= TimeSpan.Zero) return 0;
+                var now = Position + (Playing ? DateTime.UtcNow - Stamp : TimeSpan.Zero);
+                return Math.Max(0, Math.Min(1, now.TotalSeconds / Duration.TotalSeconds));
+            }
+        }
+
+        /// <summary>«1:24 / 3:45» или пустая строка, если Spotify не сообщил длительность.</summary>
+        public string TimeText
+        {
+            get
+            {
+                if (Duration <= TimeSpan.Zero) return "";
+                var now = Position + (Playing ? DateTime.UtcNow - Stamp : TimeSpan.Zero);
+                if (now > Duration) now = Duration;
+                if (now < TimeSpan.Zero) now = TimeSpan.Zero;
+                return Clock(now) + " / " + Clock(Duration);
+            }
+        }
+        static string Clock(TimeSpan t) { return t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : (int)t.TotalMinutes + ":" + t.Seconds.ToString("00"); }
     }
 
-    /// <summary>Громкость Spotify в микшере Windows. Остальные программы не затрагиваются.</summary>
+    /// <summary>
+    /// Музыка: Spotify или SoundCloud в Firefox. Громкость меняется в микшере Windows, остальные программы не затрагиваются.
+    /// SoundCloud с расширением Firefox управляется на самой странице. Без расширения остаётся громкость всего Firefox:
+    /// в микшере она одна на все вкладки, поэтому трогаем её, только когда в нём выбран SoundCloud.
+    /// </summary>
     public class SpotifyService
     {
         readonly BlockingCollection<Action> queue = new BlockingCollection<Action>();
@@ -106,11 +145,64 @@ namespace Krutilka
         /// <summary>Уровень звука Spotify прямо сейчас, 0..1. Измеряется, только пока видна карточка.</summary>
         public volatile float Level;
         readonly ManualResetEvent cardVisible = new ManualResetEvent(false);
-        volatile bool cardShown;
-        public bool CardVisible
+        volatile bool cardShown, previewShown;
+        public bool CardVisible { set { cardShown = value; UpdateMeter(); } }
+        /// <summary>Открыт предпросмотр карточки в окне программы: ему тоже нужны волны.</summary>
+        public bool PreviewVisible { set { previewShown = value; UpdateMeter(); } }
+        void UpdateMeter() { if (cardShown || previewShown) cardVisible.Set(); else cardVisible.Reset(); }
+
+        public volatile MusicSource Mode = MusicSource.Auto;
+        MusicSource source = MusicSource.Spotify;
+        readonly SoundCloudTab tab = new SoundCloudTab();
+        readonly CloudLink link = new CloudLink();
+        CloudPage page;                              // вкладка, которой управляет расширение
+        int linkPending;
+
+        /// <summary>Страница, если сейчас громкость меняет расширение, иначе null.</summary>
+        CloudPage Page { get { return source == MusicSource.SoundCloud && cloudHere && page != null && page.Works ? page : null; } }
+        bool PageMuted { get { var p = Page; return p != null ? p.Muted : tab.Muted; } }
+        const int GraceMs = 4000;                    // при смене трека страница и Windows обновляются не одновременно
+        bool cloudHere;
+        int cloudAt, chosenAt;
+
+        static bool IsPlaying(GlobalSystemMediaTransportControlsSession s)
         {
-            set { cardShown = value; if (value) cardVisible.Set(); else cardVisible.Reset(); }
+            return s != null && s.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
         }
+
+        /// <summary>Выбирает, чем управлять. true, если источник сменился.</summary>
+        bool Choose(bool force)
+        {
+            if (!force && Environment.TickCount - chosenAt < 1000) return false;
+            chosenAt = Environment.TickCount;
+            var mode = Mode; var was = source;
+            bool cloudPlays = false;
+            if (mode == MusicSource.Spotify) cloudHere = false;
+            else
+                Guard(delegate
+                {
+                    var fox = Find(MusicSource.SoundCloud);
+                    var title = fox == null ? "" : Await(fox.TryGetMediaPropertiesAsync()).Title;
+                    var linked = link.Find(title);
+                    if (linked != null) page = linked;
+                    if (linked != null || fox != null && tab.Plays(title)) { cloudHere = true; cloudAt = Environment.TickCount; if (linked == null) page = null; }
+                    else if (fox == null || Environment.TickCount - cloudAt > GraceMs) cloudHere = false;
+                    cloudPlays = cloudHere && !(page != null && page.Works ? page.Muted : tab.Muted) && IsPlaying(fox);
+                });
+            if (mode != MusicSource.Auto) source = mode;
+            else
+            {
+                bool spotifyPlays = false;
+                Guard(delegate { spotifyPlays = IsPlaying(Find(MusicSource.Spotify)); });
+                if (cloudPlays && !spotifyPlays) source = MusicSource.SoundCloud;
+                else if (spotifyPlays && !cloudPlays || !cloudHere) source = MusicSource.Spotify;
+                // Играют оба или никто: остаёмся на прежнем.
+            }
+            return source != was;
+        }
+
+        /// <summary>Настройку источника поменяли: применить сразу.</summary>
+        public void Recheck() { queue.Add(delegate { Refresh(true); Publish(false); }); }
         /// <summary>Второй аргумент true, если изменение вызвано крутилкой.</summary>
         public event Action<SpotifyState, bool> Changed;
 
@@ -122,6 +214,12 @@ namespace Krutilka
             var m = new Thread(Measure) { IsBackground = true, Name = "meter" };
             m.SetApartmentState(ApartmentState.MTA);
             m.Start();
+            link.Changed += delegate
+            {
+                if (Interlocked.Exchange(ref linkPending, 1) == 0)
+                    queue.Add(delegate { linkPending = 0; Refresh(true); Publish(false); });
+            };
+            link.Start();
         }
 
         void Measure()
@@ -166,7 +264,13 @@ namespace Krutilka
             catch (System.ComponentModel.Win32Exception) { }
         }
 
-        void Refresh(bool force) { lock (sessions) RefreshSessions(force); }
+        /// <summary>Перечитывает источник и громкость. true, если источник сменился.</summary>
+        bool Refresh(bool force)
+        {
+            bool other = Choose(force);
+            lock (sessions) RefreshSessions(force || other); // не держим замок, пока опрашиваем Firefox
+            return other;
+        }
 
         void RefreshSessions(bool force)
         {
@@ -176,8 +280,9 @@ namespace Krutilka
             sessions.Clear();
 
             var pids = new HashSet<int>();
-            foreach (var p in Process.GetProcessesByName("Spotify")) { pids.Add(p.Id); p.Dispose(); }
-            Running = pids.Count > 0;
+            bool cloud = source == MusicSource.SoundCloud;
+            foreach (var p in Process.GetProcessesByName(cloud ? "firefox" : "Spotify")) { pids.Add(p.Id); p.Dispose(); }
+            Running = pids.Count > 0 && (!cloud || cloudHere);
             if (!Running) return;
 
             var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
@@ -213,7 +318,7 @@ namespace Krutilka
             Marshal.ReleaseComObject(en);
         }
 
-        static T Await<T>(IAsyncOperation<T> op)
+        internal static T Await<T>(IAsyncOperation<T> op)
         {
             for (int i = 0; op.Status == AsyncStatus.Started; i++)
             {
@@ -225,26 +330,42 @@ namespace Krutilka
 
         GlobalSystemMediaTransportControlsSession MediaSession()
         {
+            return source == MusicSource.SoundCloud && !cloudHere ? null : Find(source);
+        }
+
+        static bool Owns(MusicSource source, string app)
+        {
+            if (source == MusicSource.Spotify) return app.IndexOf("spotify", StringComparison.OrdinalIgnoreCase) >= 0;
+            // 308046B0AF4A39CB: так Windows называет Firefox, установленный в обычную папку.
+            return app.IndexOf("firefox", StringComparison.OrdinalIgnoreCase) >= 0 || app.StartsWith("308046B0AF4A39CB", StringComparison.OrdinalIgnoreCase);
+        }
+
+        GlobalSystemMediaTransportControlsSession Find(MusicSource source)
+        {
             if (media == null) media = Await(GlobalSystemMediaTransportControlsSessionManager.RequestAsync());
             foreach (var s in media.GetSessions())
-                if (s.SourceAppUserModelId.IndexOf("spotify", StringComparison.OrdinalIgnoreCase) >= 0) return s;
+                if (Owns(source, s.SourceAppUserModelId)) return s;
             return null;
         }
 
         void Publish(bool byKnob, bool readTrack = false)
         {
-            var s = new SpotifyState { Running = Running, HasSound = sessions.Count > 0, Track = last.Track, Artist = last.Artist, Cover = last.Cover };
-            if (s.HasSound)
+            var p = Page;
+            var s = new SpotifyState { Linked = link.Connected, Source = source, Running = Running, HasSound = p != null || sessions.Count > 0, Track = last.Track, Artist = last.Artist, Cover = last.Cover,
+                Playing = last.Playing, Duration = last.Duration, Position = last.Position, Stamp = last.Stamp };
+            if (sessions.Count > 0)
             {
                 float v; bool m;
                 sessions[0].GetMasterVolume(out v);
                 sessions[0].GetMute(out m);
                 s.Volume = (int)Math.Round(v * 100);
-                s.Muted = m;
+                s.Muted = m || source == MusicSource.SoundCloud && PageMuted;
             }
-            if (!byKnob || readTrack)
+            else if (p != null) s.Muted = p.Muted;
+            if (p != null) s.Volume = p.Volume;
+            if (!byKnob || readTrack || s.Source != last.Source)
             {
-                s.Track = s.Artist = "";
+                s.Track = s.Artist = ""; s.Playing = false; s.Duration = TimeSpan.Zero;
                 if (Running)
                     Guard(delegate
                     {
@@ -254,6 +375,10 @@ namespace Krutilka
                         s.Track = info.Title ?? "";
                         s.Artist = info.Artist ?? "";
                         s.Cover = ReadCover(info);
+                        var line = ms.GetTimelineProperties();
+                        s.Playing = ms.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                        s.Duration = line.EndTime - line.StartTime; s.Position = line.Position - line.StartTime;
+                        s.Stamp = line.LastUpdatedTime.UtcDateTime;
                     });
             }
             last = s;
@@ -305,12 +430,20 @@ namespace Krutilka
             int d = Interlocked.Exchange(ref pendingSteps, 0);
             if (d == 0) return;
             Refresh(false);
-            if (sessions.Count > 0)
+            var p = Page;
+            if (p != null)
+            {
+                // Выключенный звук вращением вниз не включаем.
+                if (d > 0 || !p.Muted) link.SetVolume(p, p.Volume + d);
+                if (d > 0) foreach (var s in sessions) s.SetMute(false, ref ctx);
+            }
+            else if (sessions.Count > 0)
             {
                 float v;
                 sessions[0].GetMasterVolume(out v);
                 SetAll(Math.Round(v * 100) + d);
                 if (d > 0) foreach (var s in sessions) s.SetMute(false, ref ctx);
+                if (d > 0 && source == MusicSource.SoundCloud && tab.Muted) tab.ToggleMute();
             }
             Publish(true);
         }
@@ -326,10 +459,19 @@ namespace Krutilka
             queue.Add(delegate
             {
                 Refresh(false);
-                if (sessions.Count > 0)
+                var p = Page;
+                if (p != null)
+                {
+                    bool m = false; if (sessions.Count > 0) sessions[0].GetMute(out m);
+                    if (m) foreach (var s in sessions) s.SetMute(false, ref ctx);
+                    if (!m || p.Muted) link.ToggleMute(p);
+                }
+                else if (sessions.Count > 0)
                 {
                     bool m; sessions[0].GetMute(out m);
-                    foreach (var s in sessions) s.SetMute(!m, ref ctx);
+                    // У SoundCloud есть своя кнопка звука, и другие вкладки она не трогает. Не вышло: глушим Firefox в микшере.
+                    bool page = source == MusicSource.SoundCloud && !m && tab.ToggleMute();
+                    if (!page && !(source == MusicSource.SoundCloud && !m && tab.Muted)) foreach (var s in sessions) s.SetMute(!m, ref ctx);
                 }
                 Publish(true);
             });
@@ -339,6 +481,7 @@ namespace Krutilka
         {
             queue.Add(delegate
             {
+                Choose(false);
                 var s = MediaSession();
                 if (s == null) return;
                 Await(s.TryTogglePlayPauseAsync());
@@ -351,6 +494,7 @@ namespace Krutilka
         {
             queue.Add(delegate
             {
+                Choose(false);
                 var s = MediaSession();
                 if (s == null) return;
                 var before = TrackKey(s);
@@ -369,6 +513,7 @@ namespace Krutilka
         {
             queue.Add(delegate
             {
+                Choose(false);
                 var s = MediaSession();
                 if (s == null) return;
                 var before = TrackKey(s);

@@ -19,11 +19,12 @@ namespace Krutilka
         public byte[] Led;      // 128 байт: эффекты и настройки
         public byte[] Palette;  // 512 байт: по 7 цветов на эффект
         public byte[] Keys;     // 378 байт: R[126] G[126] B[126]
+        public bool Radio;      // прочитано по радио
     }
 
     /// <summary>
-    /// Протокол AULA F75 по кабелю (258A:010C). Настройки пишутся только по USB:
-    /// запись через приёмник 2.4G может вывести клавиатуру из строя, поэтому её здесь нет.
+    /// Протокол AULA F75 по кабелю (258A:010C). Обмен по радио устроен иначе и живёт в F75Radio:
+    /// смешивать их блоки настроек нельзя.
     /// </summary>
     public static class F75
     {
@@ -98,13 +99,6 @@ namespace Krutilka
             return null;
         }
 
-        /// <summary>Подключён ли радиоприёмник клавиатуры (в нём настройки не меняем).</summary>
-        public static bool DonglePresent()
-        {
-            foreach (var p in HidPaths())
-                if (p.IndexOf("vid_3554&pid_fa09", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            return false;
-        }
 
         static byte[] Request(byte cmd, int len)
         {
@@ -176,7 +170,7 @@ namespace Krutilka
             Thread.Sleep(SettleMs);
         }
 
-        static void Verify(byte[] want, byte[] got)
+        public static void Verify(byte[] want, byte[] got)
         {
             for (int i = 0; i < want.Length; i++)
                 if (want[i] != got[i]) throw new KeyboardException("Клавиатура не приняла настройку, попробуйте ещё раз");
@@ -197,13 +191,17 @@ namespace Krutilka
                 return new KeyboardState { Led = ReadLed(h), Palette = ReadPalette(h), Keys = Read(h, 0x86, KeysLen) };
         }
 
-        public static KeyboardState Apply(IDictionary<int, byte> led, IDictionary<int, byte> palette, byte[] keys)
+        public static void CheckAllowed(IDictionary<int, byte> led, IDictionary<int, byte> palette)
         {
             foreach (var kv in led)
                 if (!LedOffsetAllowed(kv.Key)) throw new KeyboardException("Запись в неизвестную настройку запрещена");
             foreach (var kv in palette)
                 if (kv.Key < 21 || kv.Key >= PaletteEditable) throw new KeyboardException("Запись в неизвестную настройку запрещена");
+        }
 
+        public static KeyboardState Apply(IDictionary<int, byte> led, IDictionary<int, byte> palette, byte[] keys)
+        {
+            CheckAllowed(led, palette);
             using (var h = Open())
             {
                 var curLed = ReadLed(h);
@@ -240,62 +238,110 @@ namespace Krutilka
             }
         }
 
-        static bool Same(byte[] a, byte[] b)
+        public static bool Same(byte[] a, byte[] b)
         {
             for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
             return true;
         }
     }
 
-    /// <summary>Весь обмен с клавиатурой идёт через один фоновый поток.</summary>
+    /// <summary>Весь обмен с клавиатурой, по кабелю и по радио, идёт через один фоновый поток.</summary>
     public class KeyboardService
     {
+        const int BatteryMs = 300000;
         readonly BlockingCollection<Action> queue = new BlockingCollection<Action>();
-        bool connected;
+        readonly F75Radio radio = new F75Radio();
+        LinkKind link;
+        bool online, asleep, loaded, linkSeen;
+        int askedAt, batteryAt, loadAt;
+        /// <summary>Открыто окно программы. Без него лишний раз клавиатуру по радио не читаем.</summary>
+        public volatile bool Wanted;
+        bool everLoaded;
+        DateTime readAt;
+        DeviceInfo sent;
 
         public event Action<KeyboardState> Loaded;
-        public event Action<bool> Disconnected;      // true, если виден радиоприёмник
+        public event Action<DeviceInfo> Changed;
         public event Action<string> Failed;
         public event Action Saved;
 
-        public void Start()
-        {
-            var t = new Thread(Loop) { IsBackground = true, Name = "keyboard" };
-            t.Start();
-        }
+        public void Start() { new Thread(Loop) { IsBackground = true, Name = "keyboard" }.Start(); }
 
         void Loop()
         {
-            Watch(true);
             while (true)
             {
                 Action a;
-                if (queue.TryTake(out a, 3000)) Guard(a);
-                else Watch(false);
+                Guard(Watch);
+                if (queue.TryTake(out a, 1500)) Guard(a);
             }
         }
 
-        void Watch(bool first)
+        static bool Passed(int at, int ms) { return at == 0 || Environment.TickCount - at > ms; }
+
+        void Watch()
         {
-            bool now = F75.Find() != null;
-            if (now && !connected) Guard(Load);
-            else if (!now && (connected || first)) { connected = false; Raise(Disconnected, F75.DonglePresent()); }
+            var paths = Hid.Paths();
+            bool cable = F75.Find() != null, dongle = radio.Open(paths), bluetooth = false;
+            foreach (var p in paths) if (p.Contains("3554") && p.Contains("pid") && p.Contains("fa07")) bluetooth = true;
+
+            bool air = !cable && link == LinkKind.Radio && online;
+            if (cable) air = false;
+            else if (dongle)
+            {
+                bool? told = radio.TakePushed();
+                if (told != null) air = told.Value;
+                if (Passed(askedAt, 3000)) { askedAt = Environment.TickCount; air = radio.Online() ?? air; }
+            }
+            else air = false;
+
+            var now = cable ? LinkKind.Cable : air ? LinkKind.Radio : bluetooth ? LinkKind.Bluetooth : dongle ? LinkKind.Radio : LinkKind.None;
+            bool on = cable || air || bluetooth;
+            if (now != link || on != online || !linkSeen)
+            {
+                asleep = online && !on && dongle && Activity.KeysIdle;
+                if (on) asleep = false;
+                link = now; online = on; linkSeen = true;
+                loaded = false; loadAt = 0; batteryAt = 0;
+                Publish();
+            }
+
+            if (online && link == LinkKind.Radio && Passed(batteryAt, radio.Percent < 0 ? 15000 : BatteryMs))
+            {
+                batteryAt = Environment.TickCount;
+                if (radio.ReadBattery()) { readAt = DateTime.Now; Publish(); }
+                else batteryAt -= BatteryMs - 30000; // мешали нажатия: повторим скоро
+            }
+            if (online && link != LinkKind.Bluetooth && !loaded && (Wanted || !everLoaded || link == LinkKind.Cable) && Passed(loadAt, 10000)) { loadAt = Environment.TickCount; Load(); }
+        }
+
+        void Publish()
+        {
+            var d = new DeviceInfo
+            {
+                Kind = DeviceKind.Keyboard, Name = "AULA F75", Online = online, Asleep = asleep, Link = link,
+                Percent = link == LinkKind.Radio ? radio.Percent : -1, Charging = link == LinkKind.Radio && radio.Charging, ReadAt = readAt
+            };
+            if (d.Same(sent)) return;
+            sent = d;
+            Raise(Changed, d);
         }
 
         void Load()
         {
-            var s = F75.ReadAll();
+            var s = link == LinkKind.Cable ? F75.ReadAll() : radio.ReadAll();
             Backup(s);
-            connected = true;
+            loaded = everLoaded = true;
             Raise(Loaded, s);
         }
 
         // Самые первые прочитанные настройки сохраняются, чтобы к ним можно было вернуться.
+        // Радио и кабель хранят их по-разному, поэтому и копии разные.
         static void Backup(KeyboardState s)
         {
             try
             {
-                var f = Path.Combine(Settings.Folder, "keyboard-original.txt");
+                var f = Path.Combine(Settings.Folder, s.Radio ? "keyboard-original-radio.txt" : "keyboard-original.txt");
                 if (File.Exists(f)) return;
                 Directory.CreateDirectory(Settings.Folder);
                 File.WriteAllLines(f, new[] { BitConverter.ToString(s.Led), BitConverter.ToString(s.Palette), BitConverter.ToString(s.Keys) });
@@ -313,16 +359,24 @@ namespace Krutilka
 
         static void Raise<T>(Action<T> ev, T arg) { if (ev != null) ev(arg); }
 
-        public void Reload()
-        {
-            queue.Add(delegate { if (F75.Find() != null) Load(); });
-        }
+        /// <summary>Перечитать настройки: их могли поменять кнопками на самой клавиатуре.</summary>
+        public void Reload() { queue.Add(delegate { if (online && link != LinkKind.Bluetooth) Load(); }); }
 
         public void Apply(Dictionary<int, byte> led, Dictionary<int, byte> palette, byte[] keys)
         {
             queue.Add(delegate
             {
-                F75.Apply(led, palette, keys);
+                try
+                {
+                    if (F75.Find() != null) F75.Apply(led, palette, keys);
+                    else if (link == LinkKind.Radio && online) radio.Apply(led, palette, keys);
+                    else throw new KeyboardException("Клавиатура не на связи, настройка не сохранена");
+                }
+                catch (KeyboardException)
+                {
+                    loaded = false; loadAt = Environment.TickCount; // чуть позже покажем, что в клавиатуре на самом деле
+                    throw;
+                }
                 if (Saved != null) Saved();
             });
         }

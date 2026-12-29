@@ -13,9 +13,9 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
-[assembly: AssemblyTitle("Крутилка F75")]
-[assembly: AssemblyProduct("Крутилка F75")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyTitle("Eclipse")]
+[assembly: AssemblyProduct("Eclipse")]
+[assembly: AssemblyVersion("3.0.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace Krutilka
@@ -25,7 +25,7 @@ namespace Krutilka
         [STAThread]
         public static void Main(string[] args)
         {
-            bool first;
+            bool first; // имена прежние, чтобы старая и новая версии не работали одновременно
             using (var mutex = new Mutex(true, "KrutilkaF75.Single", out first))
             using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "KrutilkaF75.Show"))
             {
@@ -42,7 +42,7 @@ namespace Krutilka
         }
     }
 
-    public class Controller : IDisposable
+    public partial class Controller : IDisposable
     {
         readonly Settings settings = Settings.Load();
         readonly KeyboardService keyboard = new KeyboardService();
@@ -60,7 +60,7 @@ namespace Krutilka
         KeyboardState state;                                        // null, пока клавиатура не прочитана
         readonly Dictionary<int, byte> dirtyLed = new Dictionary<int, byte>();
         readonly Dictionary<int, byte> dirtyPalette = new Dictionary<int, byte>();
-        bool dirtyKeys, filling, saving;
+        bool dirtyKeys, filling, saving, staleRead;
         double brushHue; double brushSat = 1; bool brushOff;        // «кисть» для своих цветов
         int brushSlot = -1;
         readonly DispatcherTimer flush = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
@@ -80,14 +80,16 @@ namespace Krutilka
         {
             using (var s = Resource("MainWindow.xaml")) win = (Window)XamlReader.Load(s);
             board = F<KeyboardView>("Board");
-            overlay = new Overlay(spotify);
+            overlay = new Overlay(spotify, settings);
             discord = new DiscordService(settings);
             rpc = new DiscordRpc(settings);
             badge = new DiscordBadge();
             WireWindow();
             WireLight();
             WireKnob();
+            WireKeys();
             WireMore();
+            WireDevices();
             WireSetup();
             WireTray();
 
@@ -95,12 +97,13 @@ namespace Krutilka
             catch (UnauthorizedAccessException) { }
 
             keyboard.Loaded += s => OnUi(delegate { OnLoaded(s); });
-            keyboard.Disconnected += d => OnUi(delegate { OnDisconnected(d); });
-            keyboard.Failed += m => OnUi(delegate { saving = false; SetStatus(m); keyboardFailed = true; });
-            keyboard.Saved += () => OnUi(delegate { saving = false; if (dirtyLed.Count + dirtyPalette.Count == 0 && !dirtyKeys) SetStatus("Сохранено в клавиатуре"); });
+            keyboard.Changed += d => OnUi(delegate { OnDevice(d); });
+            keyboard.Failed += m => OnUi(delegate { saving = false; if (keyboardOnline) SetStatus(m); keyboardFailed = true; });
+            keyboard.Saved += () => OnUi(delegate { saving = false; if (HasPending) return; SetStatus("Сохранено"); if (staleRead) keyboard.Reload(); });
             spotify.Changed += (s, byKnob) => OnUi(delegate { OnSpotify(s, byKnob); });
 
-            SetStatus("Ищу клавиатуру…");
+            KeyboardGone("Ищу клавиатуру…");
+            devices.Start();
             keyboard.Start();
             spotify.Start();
             // Пока официального подключения нет, то же самое читаем из окна Discord.
@@ -113,7 +116,7 @@ namespace Krutilka
             rpc.PersonMoved += (name, joined) => OnUi(delegate { badge.ShowPerson(name, joined); });
             discord.Start();
             rpc.Start();
-            hook = new KnobHook(settings, spotify) { DiscordKey = discord.KeyPressed };
+            hook = new KnobHook(settings, spotify) { DiscordKey = discord.KeyPressed, SearchPressed = () => OnUi(search.Toggle), PresetPressed = () => OnUi(NextPreset) };
             hook.Start();
             if (visible) ShowWindow();
         }
@@ -134,28 +137,27 @@ namespace Krutilka
             };
             using (var i = Resource("app.ico")) win.Icon = System.Windows.Media.Imaging.BitmapFrame.Create(i,
                 System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+            F<Image>("Logo").Source = Logo();
             win.Closing += (s, e) => { if (!quitting) { e.Cancel = true; win.Hide(); } };
             win.IsVisibleChanged += delegate { UpdateActivity(); };
             win.StateChanged += delegate { UpdateActivity(); };
-            win.Activated += delegate { if (!HasPending && !saving && state != null || keyboardFailed) { keyboardFailed = false; keyboard.Reload(); } };
+            win.Activated += delegate { ReloadKeyboard(); };
             F<Button>("Minimize").Click += delegate { win.WindowState = WindowState.Minimized; };
             F<Button>("CloseBtn").Click += delegate { win.Close(); };
 
             RoutedEventHandler tab = delegate
             {
                 F<Grid>("PageLight").Visibility = Vis(F<RadioButton>("TabLight").IsChecked == true);
-                F<Grid>("PageKnob").Visibility = Vis(F<RadioButton>("TabKnob").IsChecked == true);
-                F<Grid>("PageDiscord").Visibility = Vis(F<RadioButton>("TabDiscord").IsChecked == true);
-                F<Grid>("PageSetup").Visibility = Visibility.Collapsed;
-                F<Grid>("PageMore").Visibility = Vis(F<RadioButton>("TabMore").IsChecked == true);
+                F<Grid>("PageKeys").Visibility = Vis(F<RadioButton>("TabKeys").IsChecked == true);
             };
-            foreach (var n in new[] { "TabLight", "TabKnob", "TabDiscord", "TabMore" }) F<RadioButton>(n).Checked += tab;
+            foreach (var n in new[] { "TabLight", "TabKeys" }) F<RadioButton>(n).Checked += tab;
 
             frame.Tick += delegate
             {
                 double now = clock.Elapsed.TotalSeconds;
                 bool still = !SystemParameters.ClientAreaAnimation; // уважаем отключённые анимации Windows
-                board.Advance(still ? 0 : Math.Min(.1, now - lastFrame));
+                if (page == "PageHome" || page == "PageKeyboard") board.Advance(still ? 0 : Math.Min(.1, now - lastFrame));
+                if (page == "PageHome") F<KeyboardView>("BoardSmall").CopyFrom(board);
                 lastFrame = now;
             };
             flush.Tick += delegate { Flush(); };
@@ -168,6 +170,8 @@ namespace Krutilka
             bool on = win.IsVisible && win.WindowState != WindowState.Minimized;
             frame.IsEnabled = on;
             spotify.FastPolling = on;
+            keyboard.Wanted = on;
+            UpdatePolling();
         }
 
         public void ShowWindow()
@@ -177,10 +181,37 @@ namespace Krutilka
             win.Activate();
         }
 
+        /// <summary>Для заголовка берём крупный рисунок: уменьшенный, он чётче мелкого при любом масштабе Windows.</summary>
+        static ImageSource Logo()
+        {
+            using (var i = Resource("app.ico"))
+            {
+                var all = System.Windows.Media.Imaging.BitmapDecoder.Create(i, System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad).Frames;
+                System.Windows.Media.Imaging.BitmapFrame best = all[0];
+                foreach (var f in all) if (f.PixelWidth > best.PixelWidth && f.PixelWidth <= 64) best = f;
+                return best;
+            }
+        }
+
+        class DarkMenu : Forms.ToolStripProfessionalRenderer
+        {
+            class Colors : Forms.ProfessionalColorTable
+            {
+                static readonly System.Drawing.Color Back = System.Drawing.Color.FromArgb(0x15, 0x17, 0x1D), Over = System.Drawing.Color.FromArgb(0x2D, 0x31, 0x3C), Edge = System.Drawing.Color.FromArgb(0x3A, 0x3F, 0x4B);
+                public override System.Drawing.Color ToolStripDropDownBackground { get { return Back; } }
+                public override System.Drawing.Color MenuBorder { get { return Edge; } }
+                public override System.Drawing.Color MenuItemBorder { get { return Over; } }
+                public override System.Drawing.Color MenuItemSelected { get { return Over; } }
+                public override System.Drawing.Color MenuItemSelectedGradientBegin { get { return Over; } }
+                public override System.Drawing.Color MenuItemSelectedGradientEnd { get { return Over; } }
+            }
+            public DarkMenu() : base(new Colors()) { RoundedEdges = false; }
+        }
+
         bool quitting;
         void WireTray()
         {
-            var menu = new Forms.ContextMenuStrip();
+            var menu = new Forms.ContextMenuStrip { Renderer = new DarkMenu(), ShowImageMargin = false, ForeColor = System.Drawing.Color.FromArgb(0xF2, 0xF3, 0xF6), Font = new System.Drawing.Font("Bahnschrift", 10.5f) };
             menu.Items.Add("Открыть", null, delegate { ShowWindow(); });
             menu.Items.Add("Выйти", null, delegate
             {
@@ -190,7 +221,7 @@ namespace Krutilka
             });
             System.Drawing.Icon icon;
             using (var i = Resource("app.ico")) icon = new System.Drawing.Icon(i, Forms.SystemInformation.SmallIconSize);
-            tray = new Forms.NotifyIcon { Icon = icon, Text = "Крутилка F75", ContextMenuStrip = menu, Visible = true };
+            tray = new Forms.NotifyIcon { Icon = icon, Text = "Eclipse", ContextMenuStrip = menu, Visible = true };
             tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) ShowWindow(); };
         }
 
@@ -202,23 +233,28 @@ namespace Krutilka
 
         void OnLoaded(KeyboardState s)
         {
-            if (HasPending) return; // пользователь уже что-то меняет, не затираем
+            // Чтение по радио идёт секунды. Если за это время что-то изменили, ответ уже устарел: перечитаем после сохранения.
+            if (HasPending || saving) { staleRead = true; return; }
+            staleRead = false;
             state = s;
             board.Online = true;
-            SetStatus("Клавиатура подключена");
+            SetStatus("");
+            loadedAt = Environment.TickCount;
             FixKnobMode();
             Fill();
+            if (presetWaits) { presetWaits = false; NextPreset(); }
         }
 
-        void OnDisconnected(bool dongle)
+        /// <summary>Менять настройки клавиатуры сейчас нельзя.</summary>
+        void KeyboardGone(string why)
         {
-            state = null;
+            state = null; presetWaits = false;
             dirtyLed.Clear(); dirtyPalette.Clear(); dirtyKeys = false;
             board.Online = false;
             F<Grid>("PageLight").IsEnabled = false;
             F<Grid>("PageLight").Opacity = .45;
             KeyboardOnly(false);
-            SetStatus(dongle ? "Крутилка работает. Для подсветки подключите кабель" : "Подключите клавиатуру кабелем, чтобы менять подсветку");
+            SetStatus(why);
         }
 
         void KeyboardOnly(bool on)
@@ -471,7 +507,7 @@ namespace Krutilka
             filling = false;
         }
 
-        // ---------- крутилка и Spotify ----------
+        // ---------- сохранение ----------
 
         void Switch(string name, bool value, Action<bool> set)
         {
@@ -484,39 +520,8 @@ namespace Krutilka
         void SaveSettings()
         {
             try { settings.Save(); }
-            catch (IOException) { SetStatus("Не удалось сохранить настройки программы"); }
-            catch (UnauthorizedAccessException) { SetStatus("Не удалось сохранить настройки программы"); }
-        }
-
-        void WireKnob()
-        {
-            Switch("KnobOn", settings.KnobEnabled, v => { settings.KnobEnabled = v; FixKnobMode(); });
-            Switch("Fallback", settings.FallbackToSystem, v => settings.FallbackToSystem = v);
-            Switch("OverlayOn", settings.ShowOverlay, v => settings.ShowOverlay = v);
-            foreach (int n in new[] { 1, 2, 4, 5, 10 })
-                Option(F<Panel>("Steps"), "step", n + "%", n, v => { settings.Step = (int)v; SaveSettings(); });
-            Action<string, PressAction> press = (t, a) =>
-                Option(F<Panel>("Presses"), "press", t, a, v => { settings.Press = (PressAction)v; SaveSettings(); });
-            press("Пауза и треки", PressAction.Player);
-            press("Без звука", PressAction.Mute);
-            filling = true;
-            Select(F<Panel>("Steps"), settings.Step);
-            Select(F<Panel>("Presses"), settings.Press);
-            filling = false;
-
-            board.KnobTurned += d => spotify.Turn(d * settings.Step);
-            board.KnobPressed += delegate { hook.Press(); };
-        }
-
-        void OnSpotify(SpotifyState s, bool byKnob)
-        {
-            if (byKnob && s.HasSound && s.Volume != board.Volume) board.Spin(s.Volume > board.Volume ? 1 : -1);
-            board.HasSound = s.HasSound; board.Volume = s.Volume; board.Muted = s.Muted;
-            F<TextBlock>("BigVolume").Text = !s.HasSound ? "–" : s.Muted ? "Тихо" : s.Volume + "%";
-            F<TextBlock>("Track").Text = !s.Running ? "Spotify не запущен" : s.Track.Length > 0 ? s.Track : s.HasSound ? "Spotify" : "Включите трек в Spotify";
-            F<TextBlock>("Artist").Text = !s.Running ? "Откройте его, и крутилка подхватит громкость" : s.Artist;
-            if (byKnob && settings.ShowOverlay) overlay.Show(s);
-            else overlay.Refresh(s);
+            catch (IOException) { toast.Show(DeviceKind.Keyboard, "Настройки не сохранены", "Windows не дала записать файл", true); }
+            catch (UnauthorizedAccessException) { toast.Show(DeviceKind.Keyboard, "Настройки не сохранены", "Windows не дала записать файл", true); }
         }
 
         // ---------- настройки ----------
@@ -527,8 +532,9 @@ namespace Krutilka
             {
                 settings.Autostart = v;
                 try { settings.SyncAutostart(); }
-                catch (UnauthorizedAccessException) { SetStatus("Windows не разрешила изменить автозапуск"); }
+                catch (UnauthorizedAccessException) { toast.Show(DeviceKind.Keyboard, "Автозапуск не изменён", "Windows не разрешила", true); }
             });
+            Switch("NotifyOn", settings.Notify, v => settings.Notify = v);
             Switch("DiscordOn", settings.ShowDiscord, v => { settings.ShowDiscord = v; discord.Recheck(); rpc.Recheck(); });
             Switch("PingOn", settings.ShowPing, v => { settings.ShowPing = v; discord.Recheck(); });
             Switch("JoinsOn", settings.ShowJoins, v => { settings.ShowJoins = v; discord.Recheck(); });

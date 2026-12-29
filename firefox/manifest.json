@@ -1,0 +1,18 @@
+{
+  "manifest_version": 2,
+  "name": "Eclipse для SoundCloud",
+  "version": "1.0",
+  "description": "Крутилка AULA F75 двигает громкость самого SoundCloud. Нужна программа Eclipse на этом компьютере.",
+  "icons": { "48": "icon48.png", "128": "icon128.png" },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "eclipse-soundcloud@krutilka-f75",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  },
+  "background": { "scripts": ["background.js"] },
+  "content_scripts": [
+    { "matches": ["https://soundcloud.com/*"], "js": ["soundcloud.js"], "run_at": "document_idle" }
+  ]
+}

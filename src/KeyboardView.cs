@@ -13,6 +13,7 @@ namespace Krutilka
         public int Index;              // номер светодиода в матрице F75
         public double X, Y, W;         // в единицах «одна клавиша»
         public int Row;
+        public int Tone;               // 0 синяя, 1 чёрная, 2 жёлтая
         public double Cx { get { return X + W / 2; } }
         public double Cy { get { return Y + .5; } }
         public FormattedText Text;
@@ -92,8 +93,19 @@ namespace Krutilka
             k("Shift", 70, 1.75); k("↑", 82, 1); k("End", 88, 1);
             x = 0; y = 5.25; row = 5;
             k("Ctrl", 5, 1.25); k("Win", 11, 1.25); k("Alt", 17, 1.25); k("", 35, 6.25);
-            k("Alt", 53, 1.5); k("Fn", 59, 1.5); k("←", 77, 1); k("↓", 83, 1); k("→", 89, 1);
+            k("Fn", 53, 1.5); k("Ctrl", 59, 1.5); k("←", 77, 1); k("↓", 83, 1); k("→", 89, 1);
+            var yellow = new HashSet<int> { 0, 35, 81, 82, 77, 83, 89 };
+            foreach (var d in l)
+                d.Tone = yellow.Contains(d.Index) ? 2 : d.Label.Length > 1 && !(d.Row == 0 && (d.Index < 36 || d.Index >= 60)) ? 1 : 0;
             return l;
+        }
+
+        /// <summary>Повторить то, что показывает другая картинка.</summary>
+        public void CopyFrom(KeyboardView v)
+        {
+            EffectId = v.EffectId; Brightness = v.Brightness; Speed = v.Speed; Rainbow = v.Rainbow; Online = v.Online; Tint = v.Tint;
+            KeyColors = v.KeyColors; Volume = v.Volume; Muted = v.Muted; HasSound = v.HasSound; time = v.time; knobAngle = v.knobAngle;
+            InvalidateVisual();
         }
 
         public KeyboardView()
@@ -176,12 +188,14 @@ namespace Krutilka
         {
             return Color.FromRgb((byte)(a.R + (b.R - a.R) * t), (byte)(a.G + (b.G - a.G) * t), (byte)(a.B + (b.B - a.B) * t));
         }
-        static readonly Color CaseColor = Color.FromRgb(0x1B, 0x21, 0x2E), CapColor = Color.FromRgb(0x2C, 0x34, 0x45), LegendOff = Color.FromRgb(0x8D, 0x98, 0xAD);
-        static readonly Brush CaseBrush = Solid(CaseColor), WellBrush = Solid(Color.FromRgb(0x10, 0x14, 0x1D)),
-            KnobBrush = Solid(Color.FromRgb(0x3A, 0x44, 0x59)), KnobTop = Solid(Color.FromRgb(0x4B, 0x57, 0x70)), White = Solid(Colors.White);
-        static readonly Pen EdgePen = FrozenPen(Solid(Color.FromRgb(0x3A, 0x44, 0x59)), 1), HoverPen = FrozenPen(White, 1.5),
-            TrackPen = FrozenPen(Solid(Color.FromRgb(0x3A, 0x44, 0x59)), 4), VolumePen = FrozenPen(White, 4), MarkPen = FrozenPen(White, 2.5),
-            GripPen = FrozenPen(Solid(Color.FromRgb(0x22, 0x29, 0x38)), 1.5);
+        static readonly Color CaseColor = Color.FromRgb(0x14, 0x15, 0x18);
+        static readonly Color[] Caps = { Color.FromRgb(0x36, 0x3A, 0x50), Color.FromRgb(0x1D, 0x1E, 0x22), Color.FromRgb(0xF0, 0xB2, 0x3A) },
+            Legends = { Color.FromRgb(0xF0, 0xBA, 0x86), Color.FromRgb(0xE3, 0xB4, 0x88), Color.FromRgb(0x2A, 0x22, 0x10) };
+        static readonly Brush CaseBrush = Solid(CaseColor), WellBrush = Solid(Color.FromRgb(0x08, 0x09, 0x0A)),
+            KnobBrush = Solid(Color.FromRgb(0xC4, 0xC7, 0xCD)), KnobTop = Solid(Color.FromRgb(0x1A, 0x1B, 0x1F)), White = Solid(Colors.White);
+        static readonly Pen EdgePen = FrozenPen(Solid(Color.FromRgb(0x4A, 0x4E, 0x59)), 1), HoverPen = FrozenPen(White, 1.5),
+            TrackPen = FrozenPen(Solid(Color.FromRgb(0x33, 0x35, 0x3B)), 4), VolumePen = FrozenPen(White, 4), MarkPen = FrozenPen(White, 2.5),
+            GripPen = FrozenPen(Solid(Color.FromRgb(0x8A, 0x8D, 0x95)), 1.5);
         static Pen FrozenPen(Brush b, double w)
         {
             var p = new Pen(b, w) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round }; p.Freeze(); return p;
@@ -209,11 +223,11 @@ namespace Krutilka
                     glow.Inflate(-2.7, -2.7);
                     dc.DrawRoundedRectangle(Solid(Color.FromArgb((byte)(210 * level), c.R, c.G, c.B)), null, glow, 9, 9);
                 }
-                dc.DrawRoundedRectangle(Solid(Mix(CapColor, c, .16 * level)), k == hover ? HoverPen : null, r, 7, 7);
+                dc.DrawRoundedRectangle(Solid(Mix(Caps[k.Tone], c, (k.Tone == 2 ? .08 : .16) * level)), k == hover ? HoverPen : null, r, 7, 7);
                 if (k.Label.Length == 0) continue;
                 if (k.Text == null)
                     k.Text = new FormattedText(k.Label, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, k.Label.Length == 1 ? 16 : 12.5, White);
-                k.Text.SetForegroundBrush(Solid(Mix(LegendOff, Mix(c, Colors.White, .45), level)));
+                k.Text.SetForegroundBrush(Solid(k.Tone == 2 ? Legends[2] : Mix(Legends[k.Tone], Mix(c, Colors.White, .45), level)));
                 dc.DrawText(k.Text, new Point(r.X + 9, r.Y + (r.Height - k.Text.Height) / 2));
             }
             DrawKnob(dc);

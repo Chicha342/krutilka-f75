@@ -8,17 +8,27 @@ using Microsoft.Win32;
 namespace Krutilka
 {
     public enum PressAction { Player, Mute }
+    public enum CardStyle { Cover, Vinyl }
 
     public class Settings
     {
         public static readonly string Folder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Krutilka F75");
         static readonly string FilePath = Path.Combine(Folder, "settings.txt");
-        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "Krutilka F75";
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "Trio", OldRunName = "Krutilka F75";
 
         public volatile bool KnobEnabled = true;
         public volatile bool FallbackToSystem = false;
         public volatile bool ShowOverlay = true;
+        public volatile CardStyle Card = CardStyle.Cover;
+        /// <summary>Своя настройка карточки. Пока выключена, карточка стандартная.</summary>
+        public CardLook Look = new CardLook();
+        public CardLook ActiveLook { get { return Look.On ? Look : CardLook.Standard; } }
+        public volatile MusicSource Source = MusicSource.Auto;
+        static readonly Hotkey StandardSearch = new Hotkey(2, 0xC0), StandardPreset = new Hotkey(2, 0xBF); // правый Ctrl с ~ и с /. Клавиши \ и ъ заняты мутом Discord
+        public volatile bool SearchOn = true, PresetOn = true;
+        public volatile Hotkey SearchKey = StandardSearch, PresetKey = StandardPreset;
+        public volatile bool Notify = true;
         public volatile bool Autostart = true;
         public volatile bool ShowDiscord = true;
         public volatile bool ShowPing = true;
@@ -40,10 +50,18 @@ namespace Krutilka
                     int i = line.IndexOf('=');
                     if (i > 0) d[line.Substring(0, i)] = line.Substring(i + 1);
                 }
-                string v; int n; PressAction p;
+                string v; int n; PressAction p; CardStyle c; MusicSource m;
                 if (d.TryGetValue("knob", out v)) s.KnobEnabled = v == "1";
                 if (d.TryGetValue("fallback", out v)) s.FallbackToSystem = v == "1";
                 if (d.TryGetValue("overlay", out v)) s.ShowOverlay = v == "1";
+                if (d.TryGetValue("card", out v) && Enum.TryParse(v, out c)) s.Card = c;
+                if (d.TryGetValue("look", out v)) s.Look = CardLook.Parse(v);
+                if (d.TryGetValue("source", out v) && Enum.TryParse(v, out m)) s.Source = m;
+                if (d.TryGetValue("search", out v)) s.SearchOn = v == "1";
+                if (d.TryGetValue("preset", out v)) s.PresetOn = v == "1";
+                if (d.TryGetValue("searchkey", out v)) s.SearchKey = Hotkey.Parse(v, StandardSearch);
+                if (d.TryGetValue("presetkey", out v)) s.PresetKey = Hotkey.Parse(v, StandardPreset);
+                if (d.TryGetValue("notify", out v)) s.Notify = v == "1";
                 if (d.TryGetValue("autostart", out v)) s.Autostart = v == "1";
                 if (d.TryGetValue("discord", out v)) s.ShowDiscord = v == "1";
                 if (d.TryGetValue("discordapp", out v)) s.DiscordAppId = v.Trim();
@@ -65,7 +83,7 @@ namespace Krutilka
                 "knob=" + (KnobEnabled ? 1 : 0), "fallback=" + (FallbackToSystem ? 1 : 0),
                 "overlay=" + (ShowOverlay ? 1 : 0), "autostart=" + (Autostart ? 1 : 0),
                 "discord=" + (ShowDiscord ? 1 : 0), "ping=" + (ShowPing ? 1 : 0), "joins=" + (ShowJoins ? 1 : 0), "pinglimit=" + PingLimit, "discordapp=" + DiscordAppId,
-                "step=" + Step, "onpress=" + Press });
+                "card=" + Card, "look=" + Look, "source=" + Source, "search=" + (SearchOn ? 1 : 0), "searchkey=" + SearchKey, "preset=" + (PresetOn ? 1 : 0), "presetkey=" + PresetKey, "notify=" + (Notify ? 1 : 0), "step=" + Step, "onpress=" + Press });
         }
 
         /// <summary>Приводит автозапуск Windows в соответствие с настройкой (и с текущим местом exe).</summary>
@@ -73,6 +91,7 @@ namespace Krutilka
         {
             using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
             {
+                k.DeleteValue(OldRunName, false); // запись от прежнего названия программы
                 if (Autostart) k.SetValue(RunName, "\"" + System.Reflection.Assembly.GetExecutingAssembly().Location + "\" --tray");
                 else k.DeleteValue(RunName, false);
             }
@@ -107,6 +126,11 @@ namespace Krutilka
 
         /// <summary>Нажаты клавиши мута Discord. Сами клавиши проходят дальше как обычно.</summary>
         public Action<int> DiscordKey;
+        /// <summary>Сработало сочетание. Сама клавиша в другие программы не попадает.</summary>
+        public Action SearchPressed, PresetPressed;
+        /// <summary>Пока не null, следующее нажатие записывается как новое сочетание. null в аргументе: отмена.</summary>
+        public volatile Action<Hotkey> Capture;
+        int eaten;                       // клавиша сочетания, отпускание которой тоже надо скрыть
 
         public KnobHook(Settings s, SpotifyService sp)
         {
@@ -146,11 +170,42 @@ namespace Krutilka
             {
                 int vk = Marshal.ReadInt32(l);
                 bool down = ((int)w & 1) == 0;
+                Activity.KeyAt = Environment.TickCount;
+                if (Shortcut(vk, down)) return (IntPtr)1;
                 if (vk >= Mute && vk <= Up && Handle(vk, down)) return (IntPtr)1;
                 if (vk == DiscordService.KeyDeafen) Notify(vk, down, ref deafenDown);
                 else if (vk == DiscordService.KeyMute) Notify(vk, down, ref muteDown);
             }
             return CallNextHookEx(hook, code, w, l);
+        }
+
+        bool Shortcut(int vk, bool down)
+        {
+            if (vk == eaten)
+            {
+                if (!down) eaten = 0;
+                return true; // повтор при удержании не считаем новым нажатием
+            }
+            if (!down || Hotkey.IsMod(vk) || vk == 0) return false;
+            var capture = Capture;
+            Hotkey a = settings.SearchKey, b = settings.PresetKey;
+            if (capture == null && vk != a.Key && vk != b.Key) return false; // почти все нажатия уходят здесь
+            int mods = Hotkey.Pressed(k => (GetAsyncKeyState(k) & 0x8000) != 0);
+            Action run = null;
+            if (capture != null)
+            {
+                if (vk >= Mute && vk <= Up) return false;
+                var h = vk == 0x1B ? null : new Hotkey(mods, vk);
+                if (h != null && !h.Usable) return true;
+                Capture = null;
+                run = delegate { capture(h); };
+            }
+            else if (settings.SearchOn && vk == a.Key && mods == a.Mods) run = SearchPressed;
+            else if (settings.PresetOn && vk == b.Key && mods == b.Mods) run = PresetPressed;
+            if (run == null) return false;
+            eaten = vk;
+            run();
+            return true;
         }
 
         void Notify(int vk, bool down, ref bool held)

@@ -92,7 +92,7 @@ namespace Krutilka
 
         static double Linear(byte v) { double c = v / 255.0; return c <= .03928 ? c / 12.92 : Math.Pow((c + .055) / 1.055, 2.4); }
         static Color Scale(Color c, double k) { return Color.FromRgb((byte)(c.R * k), (byte)(c.G * k), (byte)(c.B * k)); }
-        static Color Darken(Color c, double maxLuminance)
+        public static Color Darken(Color c, double maxLuminance)
         {
             while (.2126 * Linear(c.R) + .7152 * Linear(c.G) + .0722 * Linear(c.B) > maxLuminance) c = Scale(c, .95);
             return c;
@@ -161,39 +161,145 @@ namespace Krutilka
         }
     }
 
-    /// <summary>Карточка трека с громкостью. Не забирает фокус и пропускает мышь.</summary>
-    public class Overlay
+    /// <summary>Пластинка: обложка вращается, блик стоит на месте, по краю белая дуга громкости.</summary>
+    class Vinyl : FrameworkElement
     {
-        const double W = 420, H = 104, BarW = 262;
-        readonly SpotifyService spotify;
-        readonly Window w;
-        readonly TextBlock title, artist, value;
-        readonly Border bar, fill;
+        public const double Size = 140;
+        const double R = Size / 2, Label = 47, SecondsPerTurn = 5;
+        readonly RotateTransform turn = new RotateTransform(0, R, R);
+        ImageSource cover;
+        double part, speed;
+        public bool Playing;
+        public bool ShowVolume = true;
+
+        static readonly Brush Black = Frozen(new RadialGradientBrush(Color.FromRgb(0x26, 0x27, 0x2B), Color.FromRgb(0x0C, 0x0D, 0x0F)));
+        static readonly Brush Empty = Frozen(new SolidColorBrush(Color.FromRgb(0x4B, 0x50, 0x5C))), Hole = Frozen(new SolidColorBrush(Color.FromRgb(0xEE, 0xEF, 0xF2)));
+        static readonly Pen Groove = Line(16, .8), Track = Line(50, 4), Rim = Line(60, 1), Volume = Line(255, 4);
+
+        static Brush Frozen(Brush b) { b.Freeze(); return b; }
+        static Pen Line(byte alpha, double w)
+        {
+            var p = new Pen(new SolidColorBrush(Color.FromArgb(alpha, 255, 255, 255)), w) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+            p.Freeze(); return p;
+        }
+
+        public Vinyl() { Width = Height = Size; RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality); }
+
+        public void Set(ImageSource image, double volume)
+        {
+            if (image == cover && volume == part) return;
+            cover = image; part = volume; InvalidateVisual();
+        }
+
+        public void Advance(double dt)
+        {
+            // Как настоящая: разгоняется и останавливается не сразу.
+            speed += ((Playing ? 1 : 0) - speed) * Math.Min(1, dt * 3);
+            turn.Angle = (turn.Angle + dt * speed * 360 / SecondsPerTurn) % 360;
+        }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            var c = new Point(R, R);
+            dc.DrawEllipse(Black, null, c, R, R);
+            for (double r = Label + 3; r < R - 9; r += 2.6) dc.DrawEllipse(null, Groove, c, r, r);
+
+            dc.PushTransform(turn);
+            Brush label = Empty;
+            if (cover != null) label = new ImageBrush(cover) { Stretch = Stretch.UniformToFill };
+            dc.DrawEllipse(label, null, c, Label, Label);
+            dc.Pop();
+
+            // Два неподвижных блика: по ним и видно, что вращается именно пластинка.
+            dc.DrawGeometry(Shine(-62), null, Wedge(-62)); dc.DrawGeometry(Shine(118), null, Wedge(118));
+            dc.DrawEllipse(null, Rim, c, Label, Label);
+            dc.DrawEllipse(Black, null, c, 7, 7);
+            dc.DrawEllipse(Hole, null, c, 2.5, 2.5);
+
+            if (!ShowVolume) return;
+            dc.DrawEllipse(null, Track, c, R - 4, R - 4);
+            if (part >= .999) dc.DrawEllipse(null, Volume, c, R - 4, R - 4);
+            else if (part > 0) dc.DrawGeometry(null, Volume, Arc(c, R - 4, -90, 360 * part));
+        }
+
+        static Point At(Point c, double r, double deg) { double a = deg * Math.PI / 180; return new Point(c.X + Math.Cos(a) * r, c.Y + Math.Sin(a) * r); }
+
+        static Geometry Arc(Point c, double r, double from, double sweep)
+        {
+            var g = new StreamGeometry();
+            using (var s = g.Open())
+            {
+                s.BeginFigure(At(c, r, from), false, false);
+                s.ArcTo(At(c, r, from + sweep), new Size(r, r), 0, sweep > 180, SweepDirection.Clockwise, true, false);
+            }
+            g.Freeze(); return g;
+        }
+
+        static Geometry Wedge(double middle)
+        {
+            var c = new Point(R, R); const double half = 24;
+            var g = new StreamGeometry();
+            using (var s = g.Open())
+            {
+                s.BeginFigure(c, true, true);
+                s.LineTo(At(c, R - 7, middle - half), false, false);
+                s.ArcTo(At(c, R - 7, middle + half), new Size(R - 7, R - 7), 0, false, SweepDirection.Clockwise, false, false);
+            }
+            g.Freeze(); return g;
+        }
+
+        static Brush Shine(double middle)
+        {
+            var c = new Point(R, R);
+            var b = new LinearGradientBrush { MappingMode = BrushMappingMode.Absolute, StartPoint = At(At(c, 45, middle), 20, middle - 90), EndPoint = At(At(c, 45, middle), 20, middle + 90) };
+            b.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 0));
+            b.GradientStops.Add(new GradientStop(Color.FromArgb(46, 255, 255, 255), .5));
+            b.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1));
+            return b;
+        }
+    }
+
+    /// <summary>Сама карточка, обычная или с пластинкой. Одна и та же на экране и в предпросмотре.</summary>
+    class CardFace : Grid
+    {
+        const double W = 420, H = 104, BarW = 262, VinylW = 430, PlateH = 92;
+        readonly TextBlock title, artist, value, time, title2, artist2, value2, time2;
+        readonly Border bar, fill, coverBox, edge;
+        readonly StackPanel text;
+        readonly Grid card, disc, volume;
         readonly System.Windows.Controls.Image cover = new System.Windows.Controls.Image { Stretch = Stretch.UniformToFill };
-        readonly Border coverBox;
         readonly GradientStop stopA = new GradientStop(CoverArt.Empty.A, 0), stopB = new GradientStop(CoverArt.Empty.B, 1);
-        readonly TranslateTransform slide = new TranslateTransform();
         readonly Waves waves;
-        readonly DispatcherTimer hide = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.6) };
+        readonly Vinyl vinyl = new Vinyl { HorizontalAlignment = HorizontalAlignment.Left };
+        public readonly TranslateTransform Slide = new TranslateTransform();
+        CardStyle style = CardStyle.Cover;
+        CardLook look = CardLook.Standard;
+        string key = CardStyle.Cover + CardLook.Standard.ToString();
         CoverArt shown;
-        TimeSpan lastFrame;
 
         static Brush WhiteA(byte a) { return new SolidColorBrush(Color.FromArgb(a, 255, 255, 255)); }
-        static bool Animated { get { return SystemParameters.ClientAreaAnimation; } }
+        static Visibility Vis(bool v) { return v ? Visibility.Visible : Visibility.Collapsed; }
 
-        public Overlay(SpotifyService spotify)
+        /// <summary>Размер без масштаба.</summary>
+        public Size Natural { get { return style == CardStyle.Vinyl ? new Size(VinylW, Vinyl.Size) : new Size(W, H); } }
+
+        public CardFace(Func<float> level)
         {
-            this.spotify = spotify;
+            VerticalAlignment = VerticalAlignment.Top;
             title = new TextBlock { FontSize = 18, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis };
             artist = new TextBlock { FontSize = 14, Foreground = WhiteA(215), TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 0) };
             value = new TextBlock { FontSize = 14, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
             fill = new Border { Background = Brushes.White, CornerRadius = new CornerRadius(2.5), HorizontalAlignment = HorizontalAlignment.Left };
             bar = new Border { Height = 5, Width = BarW - 46, CornerRadius = new CornerRadius(2.5), Background = WhiteA(75), Child = fill, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
 
-            var volume = new Grid { Margin = new Thickness(0, 9, 0, 0), Height = 18 };
+            volume = new Grid { Margin = new Thickness(0, 9, 0, 0), Height = 18 };
             volume.Children.Add(bar); volume.Children.Add(value);
-            var text = new StackPanel { Width = BarW, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 20, 0) };
-            text.Children.Add(title); text.Children.Add(artist); text.Children.Add(volume);
+            text = new StackPanel { Width = BarW, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 20, 0) };
+            time = new TextBlock { FontSize = 12.5, Foreground = WhiteA(190), VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(10, 0, 0, 1) };
+            var second = new DockPanel();
+            DockPanel.SetDock(time, Dock.Right);
+            second.Children.Add(time); second.Children.Add(artist);
+            text.Children.Add(title); text.Children.Add(second); text.Children.Add(volume);
 
             // Обложка прижата к левому краю и растворяется в градиенте.
             var fade = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
@@ -202,19 +308,117 @@ namespace Krutilka
             coverBox = new Border { Width = 126, Height = H, HorizontalAlignment = HorizontalAlignment.Left, ClipToBounds = true, OpacityMask = fade, Child = cover };
             RenderOptions.SetBitmapScalingMode(cover, BitmapScalingMode.HighQuality);
 
-            waves = new Waves { Level = () => spotify.Level };
+            waves = new Waves { Level = level };
             var back = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, .55) };
             back.GradientStops.Add(stopA); back.GradientStops.Add(stopB);
-            var card = new Grid { Width = W, Height = H, Background = back, Clip = new RectangleGeometry(new Rect(0, 0, W, H), 18, 18), RenderTransform = slide };
+            card = new Grid { Width = W, Height = H, Background = back, Clip = new RectangleGeometry(new Rect(0, 0, W, H), 18, 18), RenderTransform = Slide };
             card.Children.Add(waves); card.Children.Add(coverBox); card.Children.Add(text);
-            card.Children.Add(new Border { CornerRadius = new CornerRadius(18), BorderThickness = new Thickness(1), BorderBrush = WhiteA(45) });
+            edge = new Border { CornerRadius = new CornerRadius(18), BorderThickness = new Thickness(1), BorderBrush = WhiteA(45) };
+            card.Children.Add(edge);
 
+            title2 = new TextBlock { FontSize = 17, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis };
+            artist2 = new TextBlock { FontSize = 14, Foreground = WhiteA(215), TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 3, 0, 0) };
+            value2 = new TextBlock { FontSize = 25, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Right };
+            time2 = new TextBlock { FontSize = 12.5, Foreground = WhiteA(190), HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 1, 0, 0) };
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center }; left.Children.Add(title2); left.Children.Add(artist2);
+            var right = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 0, 0) }; right.Children.Add(value2); right.Children.Add(time2);
+            var row = new DockPanel { Margin = new Thickness(Vinyl.Size / 2 + 14, 0, 26, 0) };
+            DockPanel.SetDock(right, Dock.Right);
+            row.Children.Add(right); row.Children.Add(left);
+            var plate = new Border
+            {
+                Background = back, CornerRadius = new CornerRadius(PlateH / 2), Height = PlateH, Margin = new Thickness(Vinyl.Size / 2, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center, BorderBrush = WhiteA(45), BorderThickness = new Thickness(1), Child = row
+            };
+            disc = new Grid { Width = VinylW, Height = Vinyl.Size, RenderTransform = Slide, Visibility = Visibility.Collapsed };
+            disc.Children.Add(plate); disc.Children.Add(vinyl);
+            Children.Add(card); Children.Add(disc);
+        }
+
+        /// <summary>Применяет вид. false, если ничего не изменилось.</summary>
+        public bool Apply(CardStyle s, CardLook l)
+        {
+            var k = s + l.ToString();
+            if (k == key) return false;
+            key = k; style = s; look = l; shown = null;
+            bool round = s == CardStyle.Vinyl;
+            disc.Visibility = Vis(round); card.Visibility = Vis(!round);
+            LayoutTransform = l.Scale == 100 ? Transform.Identity : new ScaleTransform(l.Scale / 100.0, l.Scale / 100.0);
+            Opacity = l.Opacity / 100.0;
+
+            card.Clip = new RectangleGeometry(new Rect(0, 0, W, H), l.Corner, l.Corner);
+            edge.CornerRadius = new CornerRadius(l.Corner);
+            coverBox.Visibility = Vis(l.Has(CardPart.Cover));
+            text.Width = l.Has(CardPart.Cover) ? BarW : W - 44; // без обложки тексту достаётся вся ширина
+            bar.Width = text.Width - 46;
+            artist.Visibility = artist2.Visibility = Vis(l.Has(CardPart.Artist));
+            time.Visibility = time2.Visibility = Vis(l.Has(CardPart.Time));
+            volume.Visibility = Vis(l.Has(CardPart.Volume));
+            waves.Visibility = Vis(l.Has(CardPart.Waves));
+            vinyl.ShowVolume = l.Has(CardPart.Volume);
+            vinyl.InvalidateVisual();
+            return true;
+        }
+
+        public void Advance(double dt)
+        {
+            if (style == CardStyle.Vinyl) vinyl.Advance(dt);
+            else if (waves.Visibility == Visibility.Visible) waves.Advance(dt);
+        }
+
+        public void Fill(SpotifyState s, bool smooth)
+        {
+            title.Text = !s.Running ? s.OffTitle : s.Track.Length > 0 ? s.Track : s.SourceName;
+            artist.Text = !s.Running ? (s.Source == MusicSource.SoundCloud ? "Включите трек в Firefox" : "Откройте его, чтобы менять громкость") : !s.HasSound ? "Включите трек" : s.Artist;
+            value.Text = s.Muted ? "Тихо" : s.Volume + "%";
+            value.Visibility = bar.Visibility = s.HasSound ? Visibility.Visible : Visibility.Hidden;
+            fill.Width = s.Muted ? 0 : bar.Width * s.Volume / 100.0;
+
+            time.Text = time2.Text = s.Running && s.HasSound ? s.TimeText : "";
+            title2.Text = title.Text; artist2.Text = artist.Text;
+            value2.Text = value.Text; value2.Visibility = look.Has(CardPart.Volume) ? value.Visibility : Visibility.Collapsed;
+            vinyl.Playing = s.Playing && look.Has(CardPart.Spin);
+            vinyl.Set(s.Running && look.Has(CardPart.Cover) ? s.Cover.Image : null, s.HasSound && !s.Muted ? s.Volume / 100.0 : 0);
+
+            var art = s.Running ? s.Cover : CoverArt.Empty;
+            if (art == shown) return;
+            shown = art;
+            cover.Source = art.Image;
+            Color a = art.A, b = art.B;
+            if (look.Color == CardColor.Dark) { a = Color.FromRgb(0x23, 0x26, 0x2E); b = Color.FromRgb(0x0E, 0x0F, 0x13); }
+            else if (look.Color == CardColor.Own) { a = CoverArt.Darken(KeyboardView.Hsv(look.Hue / 360.0, .72, .8), .13); b = CoverArt.Darken(KeyboardView.Hsv(look.Hue / 360.0, .8, .5), .025); }
+            Recolor(stopA, a, smooth); Recolor(stopB, b, smooth);
+            if (smooth) coverBox.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320)));
+        }
+
+        static void Recolor(GradientStop stop, Color to, bool smooth)
+        {
+            stop.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(to, TimeSpan.FromMilliseconds(smooth ? 320 : 0)));
+        }
+    }
+
+    /// <summary>Окно с карточкой поверх остальных. Не забирает фокус и пропускает мышь.</summary>
+    public class Overlay
+    {
+        const double Edge = 30, Below = 16;          // отступ от края экрана; запас окна под выезд снизу
+        readonly Window w;
+        readonly CardFace face;
+        readonly Settings settings;
+        readonly DispatcherTimer hide = new DispatcherTimer();
+        TimeSpan lastFrame;
+
+        static bool Animated { get { return SystemParameters.ClientAreaAnimation; } }
+
+        public Overlay(SpotifyService spotify, Settings settings)
+        {
+            this.settings = settings;
+            face = new CardFace(() => spotify.Level);
             w = new Window
             {
                 Title = "Громкость Spotify", WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent, ShowInTaskbar = false,
                 ShowActivated = false, Topmost = true, Focusable = false, IsHitTestVisible = false, FontFamily = new FontFamily("Bahnschrift"),
-                Width = W, Height = H + 16, ResizeMode = ResizeMode.NoResize, UseLayoutRounding = true,
-                Content = new Grid { VerticalAlignment = VerticalAlignment.Top, Children = { card } }
+                ResizeMode = ResizeMode.NoResize, UseLayoutRounding = true,
+                Content = face
             };
             w.SourceInitialized += delegate
             {
@@ -242,51 +446,45 @@ namespace Krutilka
             double dt = (now - lastFrame).TotalSeconds;
             if (dt < .015) return; // не чаще 60 кадров в секунду даже на быстрых мониторах
             lastFrame = now;
-            waves.Advance(Math.Min(dt, .05));
+            face.Advance(Math.Min(dt, .05));
         }
 
         public void Show(SpotifyState s)
         {
-            Fill(s);
+            var look = settings.ActiveLook;
+            if (face.Apply(settings.Card, look)) w.Hide(); // у видов разный размер окна
+            w.Width = Math.Ceiling(face.Natural.Width * look.Scale / 100.0);
+            w.Height = Math.Ceiling(face.Natural.Height * look.Scale / 100.0) + Below;
+            face.Fill(s, w.IsVisible && Animated);
             w.BeginAnimation(UIElement.OpacityProperty, null);
             w.Opacity = 1;
             if (!w.IsVisible)
             {
-                var area = SystemParameters.WorkArea;
-                w.Left = area.Left + (area.Width - w.Width) / 2;
-                w.Top = area.Bottom - w.Height - 14;
+                Place(look);
                 w.Show();
                 if (Animated)
-                    slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(16, 0, TimeSpan.FromMilliseconds(200)) { EasingFunction = new CubicEase() });
+                    face.Slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(16, 0, TimeSpan.FromMilliseconds(200)) { EasingFunction = new CubicEase() });
             }
+            hide.Interval = TimeSpan.FromSeconds(look.Tenths / 10.0);
             hide.Stop(); hide.Start();
         }
 
+        void Place(CardLook look)
+        {
+            var area = SystemParameters.WorkArea;
+            if (look.AtCursor)
+            {
+                double k = SystemParameters.PrimaryScreenWidth / System.Windows.Forms.Screen.PrimaryScreen.Bounds.Width; // пиксели в единицы WPF
+                var r = System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Cursor.Position).WorkingArea;
+                area = new Rect(r.X * k, r.Y * k, r.Width * k, r.Height * k);
+            }
+            int col = look.Place % 3, row = look.Place / 3;
+            w.Left = col == 0 ? area.Left + Edge : col == 1 ? area.Left + (area.Width - w.Width) / 2 : area.Right - w.Width - Edge;
+            w.Top = row == 0 ? area.Top + Edge : row == 1 ? area.Top + (area.Height - w.Height + Below) / 2 : area.Bottom - w.Height + Below - Edge;
+        }
+
         /// <summary>Обновляет видимую карточку, не продлевая её показ (например, обложка пришла позже названия).</summary>
-        public void Refresh(SpotifyState s) { if (w.IsVisible) Fill(s); }
-
-        void Fill(SpotifyState s)
-        {
-            title.Text = !s.Running ? "Spotify не запущен" : s.Track.Length > 0 ? s.Track : "Spotify";
-            artist.Text = !s.Running ? "Откройте его, чтобы менять громкость" : !s.HasSound ? "Включите трек" : s.Artist;
-            value.Text = s.Muted ? "Тихо" : s.Volume + "%";
-            value.Visibility = bar.Visibility = s.HasSound ? Visibility.Visible : Visibility.Hidden;
-            fill.Width = s.Muted ? 0 : bar.Width * s.Volume / 100.0;
-
-            var art = s.Running ? s.Cover : CoverArt.Empty;
-            if (art == shown) return;
-            bool smooth = w.IsVisible && Animated;
-            shown = art;
-            cover.Source = art.Image;
-            Recolor(stopA, art.A, smooth); Recolor(stopB, art.B, smooth);
-            if (smooth) coverBox.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320)));
-        }
-
-        static void Recolor(GradientStop stop, Color to, bool smooth)
-        {
-            stop.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(to, TimeSpan.FromMilliseconds(smooth ? 320 : 0)));
-        }
-
+        public void Refresh(SpotifyState s) { if (w.IsVisible) face.Fill(s, Animated); }
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int i, int v);
     }
